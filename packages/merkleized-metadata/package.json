@@ -1,6 +1,6 @@
 {
   "name": "@dedot/merkleized-metadata",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "RFC-0078 Merkleized Metadata Implementation",
   "author": "Thang X. Vu <thang@dedot.dev>",
   "homepage": "https://dedot.dev",
@@ -22,9 +22,9 @@
     "directory": "dist"
   },
   "dependencies": {
-    "@dedot/codecs": "^1.4.0",
-    "@dedot/shape": "^1.4.0",
-    "@dedot/utils": "^1.4.0"
+    "@dedot/codecs": "^1.4.1",
+    "@dedot/shape": "^1.4.1",
+    "@dedot/utils": "^1.4.1"
   },
   "engines": {
     "node": ">=18"
