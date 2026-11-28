@@ -1,13 +1,28 @@
-import staticSubstrate from '@polkadot/types-support/metadata/static-substrate';
 import * as $ from '@dedot/shape';
 import * as util from 'util';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { $Metadata } from '../../metadata/index.js';
+import kusamaMetadataV14 from '../../extrinsic/__tests__/kusama-hex.js';
+import staticSubstrateV15 from '../../metadata/__tests__/substrate-v15-hex.js';
+import { $Metadata, unwrapOpaqueMetadata } from '../../metadata/index.js';
 import { PortableRegistry } from '../PortableRegistry.js';
 
+// Pallet index 10 with error index 4 resolves to a different pallet error in each runtime
+const cases = [
+  {
+    name: 'Kusama V14',
+    rawMetadata: kusamaMetadataV14,
+    expectedError: { pallet: 'Grandpa', name: 'InvalidKeyOwnershipProof' },
+  },
+  {
+    name: 'Substrate V15',
+    rawMetadata: unwrapOpaqueMetadata(staticSubstrateV15),
+    expectedError: { pallet: 'ElectionProviderMultiPhase', name: 'SignedCannotPayDeposit' },
+  },
+];
+
 describe('PortableRegistry', () => {
-  describe('with metadata', () => {
-    const metadata = $Metadata.tryDecode(staticSubstrate);
+  describe.each(cases)('with metadata ($name)', ({ rawMetadata, expectedError }) => {
+    const metadata = $Metadata.tryDecode(rawMetadata);
     let registry: PortableRegistry;
 
     beforeEach(() => {
@@ -64,8 +79,8 @@ describe('PortableRegistry', () => {
         const errorMeta = registry.findErrorMeta(moduleError);
 
         expect(errorMeta).toBeDefined();
-        expect(errorMeta!.pallet).toEqual('ElectionProviderMultiPhase');
-        expect(errorMeta!.name).toEqual('SignedCannotPayDeposit');
+        expect(errorMeta!.pallet).toEqual(expectedError.pallet);
+        expect(errorMeta!.name).toEqual(expectedError.name);
       });
 
       it('should return undefined for a non-existent pallet index', () => {

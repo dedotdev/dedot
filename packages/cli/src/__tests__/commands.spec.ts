@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
-import { parseMetadataFromRaw, parseMetadataFromWasm } from '../commands/chaintypes/utils.js';
+import { parseMetadataFromRaw, parseMetadataFromWasm, parseStaticSubstrate } from '../commands/chaintypes/utils.js';
 
 const METADATA_FILE = path.resolve(
   `${process.platform === 'win32' ? '' : '/'}${/file:\/{2,3}(.+)\/[^/]/.exec(import.meta.url)![1]}`,
@@ -48,5 +48,13 @@ describe('chaintypes', () => {
 
   it('should throw error for not-wasm file', async () => {
     await expect(parseMetadataFromWasm(METADATA_FILE)).rejects.toThrowError();
+  });
+
+  it('should parse vendored static substrate metadata properly', async () => {
+    const result = await parseStaticSubstrate();
+    expect(result.metadata.version).toEqual('V15');
+    expect(result.runtimeVersion.specName).toEqual('node');
+    expect(result.rpcMethods).toContain('chain_getBlockHash');
+    expect(result.rpcMethods).toContain('state_getMetadata');
   });
 });

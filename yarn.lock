@@ -330,7 +330,6 @@ __metadata:
     "@dedot/codecs": "npm:^1.4.0"
     "@dedot/codegen": "npm:^1.4.0"
     "@dedot/wasm": "npm:^0.1.0"
-    "@polkadot/types-support": "npm:^16.5.4"
     "@types/yargs": "npm:^17.0.35"
     ora: "npm:^9.0.0"
     yargs: "npm:^17.7.2"
@@ -1550,16 +1549,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@polkadot/types-support@npm:^16.5.4":
-  version: 16.5.4
-  resolution: "@polkadot/types-support@npm:16.5.4"
-  dependencies:
-    "@polkadot/util": "npm:^14.0.1"
-    tslib: "npm:^2.8.1"
-  checksum: 10c0/c137fb2ebedaa6fbe50d543338c287f9db73dc1a3ec159f5506700aa29a063d5eaf07acfb008a30de930144c904c88db1f097ca18dd3c41c223ec9ee64196067
-  languageName: node
-  linkType: hard
-
 "@polkadot/util-crypto@npm:14.0.1":
   version: 14.0.1
   resolution: "@polkadot/util-crypto@npm:14.0.1"
@@ -1581,7 +1570,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@polkadot/util@npm:14.0.1, @polkadot/util@npm:^14.0.1":
+"@polkadot/util@npm:14.0.1":
   version: 14.0.1
   resolution: "@polkadot/util@npm:14.0.1"
   dependencies:
@@ -3550,7 +3539,6 @@ __metadata:
   resolution: "dedot.dev@workspace:."
   dependencies:
     "@mxssfd/typedoc-theme": "npm:^1.1.7"
-    "@polkadot/types-support": "npm:^16.5.4"
     "@trivago/prettier-plugin-sort-imports": "npm:^4.3.0"
     happy-dom: "npm:^15.11.7"
     husky: "npm:^9.1.4"
@@ -8783,7 +8771,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tslib@npm:^2.1.0, tslib@npm:^2.3.0, tslib@npm:^2.4.0, tslib@npm:^2.6.2, tslib@npm:^2.7.0, tslib@npm:^2.8.0, tslib@npm:^2.8.1":
+"tslib@npm:^2.1.0, tslib@npm:^2.3.0, tslib@npm:^2.4.0, tslib@npm:^2.6.2, tslib@npm:^2.7.0, tslib@npm:^2.8.0":
   version: 2.8.1
   resolution: "tslib@npm:2.8.1"
   checksum: 10c0/9c4759110a19c53f992d9aae23aac5ced636e99887b51b9e61def52611732872ff7668757d4e4c61f19691e36f4da981cd9485e869b4a7408d689f6bf1f14e62

@@ -1,7 +1,7 @@
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
 import * as $ from '@dedot/shape';
 import { concatU8a, u8aToHex } from '@dedot/utils';
 import { beforeAll, describe, expect, it } from 'vitest';
+import staticSubstrateV15 from '../../metadata/__tests__/substrate-v15-hex.js';
 import { $Metadata, unwrapOpaqueMetadata } from '../../metadata/index.js';
 import { PortableRegistry } from '../../registry/index.js';
 

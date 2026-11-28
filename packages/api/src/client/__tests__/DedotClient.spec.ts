@@ -1,4 +1,4 @@
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
+import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { MethodResponse, OperationCallDone } from '@dedot/types/json-rpc';
 import { JsonRpcV2NotSupportedError } from '@dedot/utils';
 import { describe, expect, it } from 'vitest';

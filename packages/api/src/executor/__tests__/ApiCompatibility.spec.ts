@@ -1,5 +1,5 @@
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
 import { RuntimeVersion, $Bytes } from '@dedot/codecs';
+import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import * as $ from '@dedot/shape';
 import { MethodResponse, OperationCallDone } from '@dedot/types/json-rpc';
 import { ApiCompatibilityError, calcRuntimeApiHash } from '@dedot/utils';
