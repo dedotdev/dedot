@@ -2228,6 +2228,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@types/ws@npm:^8.5.12":
+  version: 8.18.2
+  resolution: "@types/ws@npm:8.18.2"
+  dependencies:
+    "@types/node": "npm:*"
+  checksum: 10c0/8cf79499d26df06ffc27109fc86f1400371a5932082a4c1269be3f11e22b9e5a403a4ba2c1a3245d5fae420c270571aa833142a3d7fdce8f6cd24a45c52a98e4
+  languageName: node
+  linkType: hard
+
 "@types/yargs-parser@npm:*":
   version: 21.0.3
   resolution: "@types/yargs-parser@npm:21.0.3"
@@ -3705,6 +3714,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "e2e-failover@workspace:e2e/failover"
   dependencies:
+    "@types/ws": "npm:^8.5.12"
     dedot: "workspace:*"
     ws: "npm:^8.18.3"
   languageName: unknown

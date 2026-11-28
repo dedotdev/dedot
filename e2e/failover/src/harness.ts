@@ -156,7 +156,13 @@ export async function probe(client: DedotClient<any>): Promise<number> {
 }
 
 /** After the client is gone, nothing must be left open and nothing must reconnect */
-export async function expectNoLeftovers(list: FaultProxy[], watchMs = 3_000, { allowStuckHandshakes = false } = {}) {
+export async function expectNoLeftovers(
+  all: FaultProxy[],
+  watchMs = 3_000,
+  { allowStuckHandshakes = false, ignore = [] as FaultProxy[] } = {},
+) {
+  // A frozen proxy never sees the abandoned socket close: nothing can be checked there
+  const list = all.filter((p) => !ignore.includes(p));
   // Node's built-in WebSocket keeps the TCP socket of a handshake it gave up on open
   // (finding F-1, see README). Those sockets never completed a handshake, so they can be
   // told apart from real leftovers with `activeConnections`.

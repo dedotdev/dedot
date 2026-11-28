@@ -39,11 +39,9 @@ const others = (list: FaultProxy[], one: FaultProxy) => list.filter((p) => p !==
 
 /** Waits until the client holds a connection to a proxy other than `from` and answers queries */
 async function recoversAwayFrom(client: any, proxies: FaultProxy[], from: FaultProxy, timeoutMs: number) {
+  // A frozen connection never closes on the proxy side, so look at the other proxies only
   const ms = await waitUntil(
-    () => {
-      const now = proxies.find((p) => p.activeConnections > 0);
-      return !!now && now !== from;
-    },
+    () => others(proxies, from).some((p) => p.activeConnections > 0),
     timeoutMs,
     `connection away from ${from.name}`,
   );
@@ -137,27 +135,19 @@ describe.each(CLIENT_KINDS)('after ready (%s client)', (kind) => {
     events.print(`${kind} freeze: moved away after ${ms}ms (watchdog 8s)`);
 
     await client.disconnect();
-    await expectNoLeftovers(proxies, 3_000, { allowStuckHandshakes: true });
+    await expectNoLeftovers(proxies, 3_000, { ignore: [current] });
   }, 180_000);
 
-  it('known gap: a clean server close (1000) does not reconnect', async () => {
+  it('a clean server close (1000) reconnects, queries continue', async () => {
     const { proxies, events, client, current } = await readyClient(kind);
 
     current.drop(1000);
-    await sleep(5_000);
-    events.print(`${kind} close 1000`);
+    const ms = await recoversAwayFrom(client, proxies, current, 20_000);
+    events.print(`${kind} close 1000: back in ${ms}ms`);
 
-    const reconnected = proxies.some((p) => p.activeConnections > 0);
-    console.log(`[${kind}] after a 1000 close: reconnected=${reconnected}`);
-    // Older than PR #750 and unchanged by it. Flip this when the behaviour is fixed.
-    expect(reconnected).toBe(false);
-
-    const r = await settlesWithin(probe(client), 40_000, 'query after a 1000 close');
-    console.log(`[${kind}] query after a 1000 close:`, r.ok ? 'resolved' : `rejected: ${r.error?.message}`);
-
-    await client.disconnect().catch(() => {});
+    await client.disconnect();
     await expectNoLeftovers(proxies);
-  }, 90_000);
+  });
 
   it('every endpoint dies with maxRetryAttempts: gives up with MaxRetryAttemptedError and stops', async () => {
     const { proxies, provider, events, client } = await readyClient(kind, 2, { maxRetryAttempts: 3 });

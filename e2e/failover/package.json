@@ -9,5 +9,8 @@
     "dedot": "workspace:*",
     "ws": "^8.18.3"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@types/ws": "^8.5.12"
+  }
 }
