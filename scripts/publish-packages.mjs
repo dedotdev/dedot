@@ -10,7 +10,7 @@
 //
 // Packages are published in dependency order. A package whose version is already on the registry
 // is skipped, so a failed run can be re-run and picks up where it stopped.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -51,16 +51,48 @@ if (!isPrerelease && tag !== 'latest') {
   process.exit(1);
 }
 
-const isPublished = (name) => {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Returns { gitHead } for a version on the registry, or null when it is not there (E404).
+// Other failures (network, 5xx) are thrown: reading them as "not published" would make a re-run
+// try to publish over an existing version.
+const viewPublished = (name) => {
   try {
-    return run('npm', ['view', `${name}@${version}`, 'version', ...registryArgs], { stdio: 'pipe' }).trim() === version;
+    const output = run('npm', ['view', `${name}@${version}`, 'gitHead', 'version', '--json', ...registryArgs], {
+      stdio: 'pipe',
+    }).trim();
+    if (!output) return null;
+    const info = JSON.parse(output);
+    return info.version === version ? { gitHead: info.gitHead } : null;
   } catch (error) {
-    // E404: package or version not found. Anything else (network, 5xx) must not be read as
-    // "not published", or a re-run would try to publish over an existing version.
-    if (`${error.stderr}${error.stdout}`.includes('E404')) return false;
+    if (`${error.stderr}${error.stdout}`.includes('E404')) return null;
     throw error;
   }
 };
+
+// A version already on npm counts as done only if it was built from the commit being released
+// (copy-files-to-dist records it as gitHead). Otherwise the release would mix packages from two
+// commits, e.g. when a new run is started after main moved on instead of re-running the old one.
+const checkSameCommit = (name, published, expectedGitHead) => {
+  if (!expectedGitHead || !published.gitHead) {
+    console.warn(`  warning: cannot tell which commit ${name}@${version} was published from`);
+    return;
+  }
+  if (published.gitHead !== expectedGitHead) {
+    console.error(
+      `${name}@${version} is already on npm, published from ${published.gitHead}, but this build is ${expectedGitHead}.\n` +
+        'Re-run the original workflow run (Re-run failed jobs), or bump the version.',
+    );
+    process.exit(1);
+  }
+};
+
+const publish = (distDir) =>
+  spawnSync(
+    'npm',
+    ['publish', distDir, '--access', 'public', '--tag', tag, ...registryArgs, ...(dryRun ? ['--dry-run'] : [])],
+    { encoding: 'utf8', stdio: ['ignore', 'inherit', 'pipe'] },
+  );
 
 console.log(`Publishing ${packages.length} packages at ${version} with dist-tag "${tag}"${dryRun ? ' (dry run)' : ''}`);
 
@@ -82,25 +114,47 @@ for (const pkg of packages) {
     process.exit(1);
   }
 
-  if (isPublished(pkg.name)) {
+  const existing = viewPublished(pkg.name);
+  if (existing) {
+    checkSameCommit(pkg.name, existing, distPkg.gitHead);
     console.log(`- ${pkg.name}@${version} is already published, skipping`);
     skipped.push(pkg.name);
     continue;
   }
 
-  console.log(`- publishing ${pkg.name}@${version}`);
-  run(
-    'npm',
-    ['publish', distDir, '--access', 'public', '--tag', tag, ...registryArgs, ...(dryRun ? ['--dry-run'] : [])],
-    {
-      stdio: 'inherit',
-    },
-  );
+  console.log(`- ${dryRun ? 'would publish' : 'publishing'} ${pkg.name}@${version}`);
+  const result = publish(distDir);
+  process.stderr.write(result.stderr ?? '');
+
+  if (result.status !== 0) {
+    // The registry can lag behind a publish made moments ago (e.g. a quick re-run), so
+    // `npm view` said 404 but the version exists. Treat it as already published once the
+    // registry shows it, from the same commit.
+    if (/previously published|cannot publish over/i.test(result.stderr ?? '')) {
+      let info = null;
+      for (let attempt = 0; attempt < 6 && !info; attempt++) {
+        await sleep(10_000);
+        info = viewPublished(pkg.name);
+      }
+      if (info) {
+        checkSameCommit(pkg.name, info, distPkg.gitHead);
+        console.log(`  ${pkg.name}@${version} was already published, skipping`);
+        skipped.push(pkg.name);
+        continue;
+      }
+    }
+    console.error(`${pkg.name}: npm publish failed (exit ${result.status ?? result.signal})`);
+    process.exit(1);
+  }
+
   published.push(pkg.name);
 }
 
-console.log(`\nDone: ${published.length} published, ${skipped.length} already on the registry.`);
+console.log(
+  `\nDone: ${published.length} ${dryRun ? 'would be published (dry run)' : 'published'}, ` +
+    `${skipped.length} already on the registry.`,
+);
 
 if (process.env.GITHUB_OUTPUT) {
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\npublished=${published.length}\n`);
+  fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\npublished=${dryRun ? 0 : published.length}\n`);
 }

@@ -50,7 +50,9 @@ const main = () => {
 
       // Record the commit being published (lerna publish used to do this)
       const gitHead = getGitHead();
+      // Without git, drop the stale gitHead carried by the source package.json
       if (gitHead) pkgJson.gitHead = gitHead;
+      else delete pkgJson.gitHead;
 
       if (pkgJson.name === '@dedot/cli') {
         pkgJson.main = './index.js';

@@ -26,8 +26,11 @@ committed or tagged.
 
 ## A run failed halfway
 
-Re-run it. Versions already on npm are skipped, and the tag and GitHub release are created only if
-missing. If a broken version made it out, publish a fix rather than unpublishing; use
+Use **Re-run failed jobs** on that run. Versions already on npm are skipped, and the tag and GitHub
+release are created only if missing. A new run started after `main` moved on refuses to continue,
+because the packages already on npm were built from the older commit; re-run the original run, or
+bump the version. Only one run per mode can wait in the queue: dispatching again while one is
+pending cancels the pending one. If a broken version made it out, publish a fix rather than unpublishing; use
 `npm deprecate <pkg>@<version> "<reason>"` to warn users.
 
 ## One-time setup

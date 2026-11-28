@@ -33,8 +33,11 @@ on:
         type: boolean
         default: false
 
+# One group per mode, so a queued snapshot never replaces a queued release. Note that GitHub
+# keeps only one pending run per group: dispatching twice while a run is in progress cancels
+# the first pending one.
 concurrency:
-  group: release
+  group: release-${{ inputs.mode }}
   cancel-in-progress: false
 
 permissions:
@@ -139,7 +142,7 @@ jobs:
           # commit as gitHead. Guards against a version published by hand from another commit.
           # Retry: the registry can take a moment to serve a version that was just published.
           NPM_GIT_HEAD=""
-          for attempt in 1 2 3 4 5 6; do
+          for attempt in $(seq 1 12); do
             NPM_GIT_HEAD=$(npm view "dedot@${VERSION}" gitHead 2> /dev/null || true)
             [ -n "$NPM_GIT_HEAD" ] && break
             sleep 10

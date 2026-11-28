@@ -76,6 +76,10 @@ jobs:
 
           PREID_ARGS=()
           if [[ "$BUMP" == pre* ]]; then
+            if [ -z "$PREID" ]; then
+              echo "::error::Set the preid input (e.g. rc) for a ${BUMP} bump"
+              exit 1
+            fi
             PREID_ARGS=(--preid "$PREID")
           fi
 
