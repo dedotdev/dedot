@@ -80,6 +80,10 @@ jobs:
           fi
 
           PREID_ARGS=()
+          if [[ "$BUMP" != pre* && -n "$PREID" ]]; then
+            echo "::error::preid only applies to pre* bumps; clear it, or put the full version in custom (e.g. 1.5.0-rc.0)"
+            exit 1
+          fi
           if [[ "$BUMP" == pre* ]]; then
             if [ -n "$PREID" ]; then
               PREID_ARGS=(--preid "$PREID")

@@ -79,7 +79,7 @@ const viewPublished = (name) => {
 const checkSameCommit = (name, published, expectedGitHead) => {
   if (!expectedGitHead || !published.gitHead) {
     const message = `cannot tell which commit ${name}@${version} was published from (gitHead missing ${
-      expectedGitHead ? 'on npm' : 'in dist/package.json: was git available to copy-files-to-dist?'
+      expectedGitHead ? 'on npm' : 'for HEAD: is git available?'
     })`;
     if (dryRun) {
       console.warn(`  warning: ${message}`);
@@ -139,6 +139,21 @@ const head = (() => {
   }
 })();
 
+// Check what is already on npm for every package before publishing any: a version already
+// published from another commit must stop the run before this commit adds packages to it.
+// Packages found here (from an earlier attempt at this commit) count as on npm in the report,
+// even if a later check fails.
+const existingByName = new Map();
+for (const pkg of packages) {
+  const existing = viewPublished(pkg.name);
+  if (existing) {
+    checkSameCommit(pkg.name, existing, head);
+    skipped.push(pkg.name);
+  }
+  existingByName.set(pkg.name, existing);
+}
+report();
+
 const dists = packages.map((pkg) => {
   const distDir = path.join(pkg.location, 'dist');
   const distPkgPath = path.join(distDir, 'package.json');
@@ -165,20 +180,9 @@ const dists = packages.map((pkg) => {
   return { pkg, distDir, distPkg };
 });
 
-// Also check what is already on npm for every package before publishing any: a version already
-// published from another commit must stop the run before this commit adds packages to it.
-const existingByName = new Map();
-for (const { pkg, distPkg } of dists) {
-  const existing = viewPublished(pkg.name);
-  if (existing) checkSameCommit(pkg.name, existing, distPkg.gitHead);
-  existingByName.set(pkg.name, existing);
-}
-
-for (const { pkg, distDir, distPkg } of dists) {
+for (const { pkg, distDir } of dists) {
   if (existingByName.get(pkg.name)) {
     console.log(`- ${pkg.name}@${version} is already published, skipping`);
-    skipped.push(pkg.name);
-    report();
     continue;
   }
 
@@ -197,7 +201,7 @@ for (const { pkg, distDir, distPkg } of dists) {
         info = viewPublished(pkg.name);
       }
       if (info) {
-        checkSameCommit(pkg.name, info, distPkg.gitHead);
+        checkSameCommit(pkg.name, info, head);
         console.log(`  ${pkg.name}@${version} was already published, skipping`);
         skipped.push(pkg.name);
         report();

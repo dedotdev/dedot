@@ -5,8 +5,9 @@
 #              "Prepare release" workflow and merge its PR). Runs on main only. Stable versions go
 #              to the `latest` dist-tag, prereleases to their preid (1.5.0-rc.0 → `rc`).
 #              Afterwards creates the vX.Y.Z tag and a GitHub release with generated notes.
-#   snapshot - publishes the selected branch as <next patch>-next.<sha>.0 under the `next`
-#              dist-tag (what `yarn publish:next` did). Nothing is committed or tagged.
+#   snapshot - publishes the selected branch as <next patch>-next.<sha>.0 (or, on a prerelease
+#              like 1.5.0-rc.0, as 1.5.0-rc.0.next.<sha>) under the `next` dist-tag (what
+#              `yarn publish:next` did). Nothing is committed or tagged.
 #
 # Re-running is safe: versions already on npm are skipped, and the tag/release is created only
 # if missing.
@@ -23,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'release = publish the version in lerna.json (main only); snapshot = publish this branch as x.y.z-next.<sha>.0'
+        description: 'release = publish the version in lerna.json (main only); snapshot = publish this branch as a -next.<sha> version'
         type: choice
         options: [release, snapshot]
         default: release
@@ -83,13 +84,17 @@ jobs:
           SHA=$(git rev-parse --short=8 HEAD)
           # semver forbids numeric prerelease parts with a leading zero (e.g. next.01234567)
           if [[ "$SHA" =~ ^[0-9]+$ ]]; then SHA="g${SHA}"; fi
-          # On a prerelease (1.5.0-rc.0), stay below the upcoming stable: 1.5.0-next.<sha>.0.
-          # Otherwise go to the next patch: 1.4.0 -> 1.4.1-next.<sha>.0.
-          BUMP=prepatch
-          if [[ "$(node -p "require('./lerna.json').version")" == *-* ]]; then BUMP=prerelease; fi
+          CURRENT=$(node -p "require('./lerna.json').version")
+          if [[ "$CURRENT" == *-* ]]; then
+            # On a prerelease, sort between it and the next one: 1.5.0-rc.0 < 1.5.0-rc.0.next.<sha>
+            # < 1.5.0-rc.1 < 1.5.0, whatever the preid is called.
+            TARGET=("${CURRENT}.next.${SHA}")
+          else
+            # Otherwise the next patch: 1.4.0 -> 1.4.1-next.<sha>.0
+            TARGET=(prepatch --preid "next.${SHA}")
+          fi
           # --exact: snapshot packages pin each other, so a later snapshot can't satisfy the range
-          npx lerna version "$BUMP" --exact \
-            --preid "next.${SHA}" \
+          npx lerna version "${TARGET[@]}" --exact \
             --force-publish --no-private \
             --no-git-tag-version --no-push --yes
 
@@ -144,7 +149,13 @@ jobs:
 
       - name: Publish to npm
         id: publish
-        run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.dist-tag }}" ${{ inputs.dry-run && '--dry-run' || '' }}
+        env:
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          ARGS=(--tag "$DIST_TAG")
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          node scripts/publish-packages.mjs "${ARGS[@]}"
 
       - name: Create tag and GitHub release
         id: tag

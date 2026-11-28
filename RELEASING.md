@@ -22,7 +22,8 @@ or tagging.
 ## Snapshot (`next`)
 
 **Actions → Release → Run workflow** on any branch, mode `snapshot`, then approve the
-`npm-snapshot` deployment. Publishes `<next patch>-next.<sha>.0` under the `next` dist-tag (what
+`npm-snapshot` deployment. Publishes `<next patch>-next.<sha>.0` (or `1.5.0-rc.0.next.<sha>` when
+the current version is a prerelease) under the `next` dist-tag (what
 `yarn publish:next` did), with internal dependencies pinned exactly. Nothing is committed or
 tagged.
 
