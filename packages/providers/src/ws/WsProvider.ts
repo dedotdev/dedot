@@ -140,6 +140,14 @@ const HEALTHY_CONNECTION_THRESHOLD_MS = 10_000;
 const FAILED_ENDPOINT_COOLDOWN_MS = 60_000;
 
 /**
+ * How long to wait for the close event after the provider closes a socket by itself (endpoint
+ * switch or connect timeout). A peer that is gone, or a network path that went dead, never
+ * confirms the close, and the close event would only come when the OS gives up on the TCP
+ * connection, minutes later. Past this delay the socket is abandoned and the provider moves on.
+ */
+const CLOSE_CONFIRMATION_TIMEOUT_MS = 3_000;
+
+/**
  * @name WsProvider
  * @description A JSON-RPC provider that connects to WebSocket endpoints with support for
  * single endpoint, multiple endpoints for failover, and custom endpoint selection logic.
@@ -212,6 +220,14 @@ export class WsProvider extends SubscriptionProvider {
   #timeoutTimer?: ReturnType<typeof setInterval>;
   #connectTimer?: ReturnType<typeof setTimeout>;
   #healthyTimer?: ReturnType<typeof setTimeout>;
+  #retryTimer?: ReturnType<typeof setTimeout>;
+  #closeConfirmationTimer?: ReturnType<typeof setTimeout>;
+
+  // Set by a manual disconnect(): no more connection attempts until the next connect()
+  #stopped: boolean = false;
+
+  // Rejects a pending connect() when disconnect() is called before it resolved
+  #abortConnect?: (error: Error) => void;
 
   // Connection state tracking
   #attempt: number = 0;
@@ -242,6 +258,7 @@ export class WsProvider extends SubscriptionProvider {
     this.#attempt = 0;
     this.#initialized = false;
     this.#lastError = undefined;
+    this.#stopped = false;
 
     this.#connectAndRetry().catch(console.error);
     return this.#untilConnected();
@@ -251,14 +268,19 @@ export class WsProvider extends SubscriptionProvider {
     return new Promise((resolve, reject) => {
       const doResolve = () => {
         this.#initialized = true;
+        this.#abortConnect = undefined;
         resolve(this);
         this.off('error', attemptReject);
       };
 
       const doReject = (error: Error) => {
+        this.#abortConnect = undefined;
         reject(error);
         this.off('connected', doResolve);
+        this.off('error', attemptReject);
       };
+
+      this.#abortConnect = doReject;
 
       this.once('connected', doResolve);
 
@@ -446,6 +468,9 @@ export class WsProvider extends SubscriptionProvider {
 
       const headers = await this.#getHeaders();
 
+      // disconnect() was called while the endpoint or headers were being resolved
+      if (this.#stopped) return;
+
       this.#ws = this.createWebSocket(this.#currentEndpoint, headers);
       this.#ws.onopen = this.#onSocketOpen;
       this.#ws.onclose = this.#onSocketClose;
@@ -483,11 +508,16 @@ export class WsProvider extends SubscriptionProvider {
   }
 
   #retry(immediate?: boolean) {
+    if (this.#stopped) return;
     if (immediate !== true && !this.#retryEnabled) return;
 
     if (this.#canRetry) {
-      setTimeout(
+      this.#clearRetryTimer();
+      this.#retryTimer = setTimeout(
         () => {
+          this.#retryTimer = undefined;
+          if (this.#stopped) return;
+
           this._setStatus('reconnecting');
           this.#connectAndRetry().catch(console.error);
         },
@@ -507,6 +537,10 @@ export class WsProvider extends SubscriptionProvider {
         this.#recovering.resolve();
         this.#recovering = undefined;
       }
+
+      // Settle a pending connect() with the real reason first: listeners of the error below may
+      // disconnect right away, which would otherwise reject it as a manual disconnect
+      this.#abortConnect?.(error);
 
       this.emit('error', error);
       this._setStatus('disconnected');
@@ -531,6 +565,10 @@ export class WsProvider extends SubscriptionProvider {
       this.#recovering = undefined;
     }
 
+    // Requests left over from the previous connection. Taken before resubscribing: the
+    // resubscriptions below register new handlers at once, which must not be sent a second time.
+    const pendingHandlers = Object.entries(this._handlers);
+
     // re-subscribe to previous subscriptions if this is a reconnect
     Object.keys(this._subscriptions).forEach((subkey) => {
       const { input, callback, subscription } = this._subscriptions[subkey];
@@ -540,18 +578,23 @@ export class WsProvider extends SubscriptionProvider {
         return;
       }
 
-      this.subscribe(input, callback).then((newsub) => {
-        // Remove the old subscription record
-        delete this._subscriptions[subkey];
+      this.subscribe(input, callback)
+        .then((newsub) => {
+          // Remove the old subscription record
+          delete this._subscriptions[subkey];
 
-        // This is a bit of a hack, but we need to update the subscription object
-        // So that the old/prev-unsubscribe method will work correctly
-        Object.assign(subscription, newsub);
-      });
+          // This is a bit of a hack, but we need to update the subscription object
+          // So that the old/prev-unsubscribe method will work correctly
+          Object.assign(subscription, newsub);
+        })
+        .catch((e) => {
+          // The new connection did not take the subscription (e.g: the endpoint does not answer).
+          // The old record is kept, so the subscription is set up again on the next connection.
+          console.error(`Failed to resubscribe to ${input.subscribe} on ${this.#currentEndpoint}`, e);
+        });
     });
 
     // retry pending requests that were queued during disconnection
-    const pendingHandlers = Object.entries(this._handlers);
     if (pendingHandlers.length > 0) {
       for (const [oldIdStr, { defer, request }] of pendingHandlers) {
         const oldId = Number(oldIdStr);
@@ -618,9 +661,63 @@ export class WsProvider extends SubscriptionProvider {
     this.#clearTimeoutHandler();
     this.#clearConnectTimeoutHandler();
     this.#clearHealthyConnectionTimer();
+    this.#clearRetryTimer();
+    this.#clearCloseConfirmationTimer();
+  }
+
+  #clearRetryTimer() {
+    if (!this.#retryTimer) return;
+
+    clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
+  }
+
+  #clearCloseConfirmationTimer() {
+    if (!this.#closeConfirmationTimer) return;
+
+    clearTimeout(this.#closeConfirmationTimer);
+    this.#closeConfirmationTimer = undefined;
+  }
+
+  /**
+   * Close the current socket to move on to another connection attempt.
+   *
+   * Normally the close event follows at once and the regular close handling retries. If it does
+   * not come within CLOSE_CONFIRMATION_TIMEOUT_MS (the peer or the network path is gone), the
+   * socket is abandoned and handled as closed, so the provider does not stay stuck on it.
+   *
+   * @param immediate retry at once (endpoint switch) or after the retry delay (connect timeout)
+   */
+  #closeAndMoveOn(immediate: boolean) {
+    const ws = this.#ws;
+    if (!ws) return;
+
+    try {
+      ws.close();
+    } catch {}
+
+    this.#clearCloseConfirmationTimer();
+    this.#closeConfirmationTimer = setTimeout(() => {
+      this.#closeConfirmationTimer = undefined;
+      // The close event came in the meantime, or a different socket is in use now
+      if (this.#ws !== ws) return;
+
+      console.warn(
+        `No close confirmation from ${this.#currentEndpoint} after ${CLOSE_CONFIRMATION_TIMEOUT_MS}ms, moving on...`,
+      );
+
+      // Free the underlying socket where the implementation allows it (the `ws` package)
+      try {
+        (ws as any).terminate?.();
+      } catch {}
+
+      // 1005 (no status) retries at once, 1006 (abnormal closure) after the retry delay
+      this.#onSocketClose({ code: immediate ? 1005 : 1006, reason: 'close not confirmed' } as CloseEvent);
+    }, CLOSE_CONFIRMATION_TIMEOUT_MS);
   }
 
   #onSocketClose = (event: CloseEvent) => {
+    this.#clearCloseConfirmationTimer();
     this.#clearWs();
     this.#clearTimeoutHandler();
     this.#clearConnectTimeoutHandler();
@@ -631,20 +728,26 @@ export class WsProvider extends SubscriptionProvider {
 
     this._setStatus('disconnected');
 
-    // attempt to reconnect if the connection was not closed manually (via .disconnect())
-    const normalClosure = event.code === 1000;
-    if (!normalClosure) {
-      // Remember the endpoint that just dropped so array failover prefers a different one
-      if (this.#currentEndpoint) this.#failedEndpoints.set(this.#currentEndpoint, Date.now());
+    // A manual disconnect() detaches the socket before closing it, so any close that gets here
+    // came from the server or the network, a clean one (1000) included: reconnect
 
-      // Initialize recovering promise to queue incoming requests during reconnection
-      this.#recovering = deferred<void>();
+    // Remember the endpoint that just dropped so array failover prefers a different one
+    if (this.#currentEndpoint) this.#failedEndpoints.set(this.#currentEndpoint, Date.now());
 
-      console.warn(`disconnected from ${this.#currentEndpoint}: ${event.code} - ${event.reason}, reconnecting...`);
+    const shouldRetryImmediate = !event.code || event.code === 1005; // no code available or no status received
 
-      const shouldRetryImmediate = !event.code || event.code === 1005; // no code available or no status received
-      this.#retry(shouldRetryImmediate);
+    // Without a retry coming, requests must fail at once rather than wait for a connection
+    if (!this.#retryEnabled && !shouldRetryImmediate) {
+      console.warn(`disconnected from ${this.#currentEndpoint}: ${event.code} - ${event.reason}`);
+      return;
     }
+
+    // Initialize recovering promise to queue incoming requests during reconnection
+    this.#recovering = deferred<void>();
+
+    console.warn(`disconnected from ${this.#currentEndpoint}: ${event.code} - ${event.reason}, reconnecting...`);
+
+    this.#retry(shouldRetryImmediate);
   };
 
   #onSocketError = (error: Event) => {
@@ -696,7 +799,7 @@ export class WsProvider extends SubscriptionProvider {
       console.warn(`Connection to ${this.#currentEndpoint} timed out after ${connectTimeout}ms, reconnecting...`);
       // Force-close the half-open socket; the close handler will trigger a retry
       // that rotates to a different endpoint.
-      this.#ws?.close();
+      this.#closeAndMoveOn(false);
     }, connectTimeout);
   }
 
@@ -737,29 +840,41 @@ export class WsProvider extends SubscriptionProvider {
   }
 
   async disconnect(switchEndpoint?: boolean): Promise<void> {
+    if (!!switchEndpoint) {
+      // Without a socket the provider is already between attempts, moving to another endpoint
+      if (this.#stopped || !this.#ws) return;
+
+      this.#closeAndMoveOn(true);
+      return;
+    }
+
+    // A manual disconnect works in any state, also while reconnecting: no more attempts after it
+    this.#stopped = true;
+
+    this.#clearRetryTimer();
+    this.#clearCloseConfirmationTimer();
+
+    const ws = this.#ws;
+    // Detach first, so the close event of this socket does not trigger a reconnect
+    this.#clearWs();
+
     try {
-      assert(this.#ws, 'Websocket connection does not exist');
-
-      if (!!switchEndpoint) {
-        this.#ws.close();
-      } else {
-        // https://developer.mozilla.org/en-US/docs/Web/API/CloseEvent/code
-        this.#ws.close(1000); // Normal closure
-        this._setStatus('disconnected');
-
-        if (this.#recovering) {
-          this.#recovering.resolve();
-          this.#recovering = undefined;
-        }
-
-        this._cleanUp();
-      }
+      // https://developer.mozilla.org/en-US/docs/Web/API/CloseEvent/code
+      ws?.close(1000); // Normal closure
     } catch (error: any) {
       console.error('Error disconnecting from websocket', error);
-      this.emit('error', error);
-
-      throw error;
     }
+
+    this._setStatus('disconnected');
+
+    if (this.#recovering) {
+      this.#recovering.resolve();
+      this.#recovering = undefined;
+    }
+
+    this.#abortConnect?.(new NetworkDisconnectedError('Disconnected before a connection was established'));
+
+    this._cleanUp();
   }
 
   override async send<T = any>(method: string, params: any[]): Promise<T> {

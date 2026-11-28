@@ -1,4 +1,10 @@
-import { JsonRpcRequest, JsonRpcResponse, MaxRetryAttemptedError, WsConnectionError } from '@dedot/providers';
+import {
+  JsonRpcRequest,
+  JsonRpcResponse,
+  MaxRetryAttemptedError,
+  NetworkDisconnectedError,
+  WsConnectionError,
+} from '@dedot/providers';
 import { Client, Server } from 'mock-socket';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsEndpointSelector, WsProvider, WsProviderOptions } from '../WsProvider.js';
@@ -364,13 +370,22 @@ describe('WsProvider', () => {
       onmessage: any = null;
       onerror: any = null;
       readyState = 0;
+      // A frozen socket never confirms a close, like one whose peer or network path is gone
+      frozen = false;
+      terminated = false;
+      sent: any[] = [];
 
       constructor(
         public url: string,
         reachable: boolean,
+        hanging = false,
+        private answering: () => boolean = () => false,
       ) {
         setTimeout(() => {
-          if (reachable) {
+          if (hanging) {
+            // The handshake is never answered
+            this.frozen = true;
+          } else if (reachable) {
             this.readyState = 1;
             this.onopen?.({});
           } else {
@@ -381,7 +396,16 @@ describe('WsProvider', () => {
         }, 0);
       }
 
-      send() {}
+      send(data: string) {
+        const request = JSON.parse(data);
+        this.sent.push(request);
+        if (!this.answering()) return;
+
+        setTimeout(() => {
+          if (this.readyState !== 1) return;
+          this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: request.id, result: `sub-${request.id}` }) });
+        }, 0);
+      }
 
       // Drop the connection from the remote side
       drop() {
@@ -391,17 +415,33 @@ describe('WsProvider', () => {
 
       close(code?: number) {
         if (this.readyState === 3) return;
+        if (this.frozen) {
+          this.readyState = 2; // CLOSING, for good
+          return;
+        }
         this.readyState = 3;
         setTimeout(() => this.onclose?.({ code: code ?? 1005, reason: '' }), 0);
+      }
+
+      terminate() {
+        this.terminated = true;
       }
     }
 
     class FakeNetworkProvider extends WsProvider {
       reachable = new Set<string>([ALIVE]);
+      hanging = new Set<string>();
+      // Whether the endpoints answer requests
+      answering = false;
       sockets: FakeSocket[] = [];
 
       protected override createWebSocket(endpoint: string): any {
-        const socket = new FakeSocket(endpoint, this.reachable.has(endpoint));
+        const socket = new FakeSocket(
+          endpoint,
+          this.reachable.has(endpoint),
+          this.hanging.has(endpoint),
+          () => this.answering,
+        );
         this.sockets.push(socket);
         return socket;
       }
@@ -510,6 +550,320 @@ describe('WsProvider', () => {
 
       await expect(provider.connect()).rejects.toThrow('Cannot reconnect to network after 2 retry attempts');
       expect(provider.attempted.length).toBe(3);
+    });
+
+    describe('randomized: retry rules hold for any mix of endpoints and failures', () => {
+      // Small seeded generator, so a failing case can be replayed from its seed
+      const rng = (seed: number) => () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+
+      const CASES = 200;
+
+      it(`first connect, ${CASES} cases: one pass over the endpoints, then resolve or reject`, async () => {
+        for (let seed = 1; seed <= CASES; seed++) {
+          const random = rng(seed);
+          const count = 1 + Math.floor(random() * 4);
+          const endpoints = Array.from({ length: count }, (_, i) => `ws://node-${i}`);
+          const reachable = endpoints.filter(() => random() < 0.5);
+
+          vi.spyOn(Math, 'random').mockImplementation(random);
+          const provider = newProvider({
+            endpoint: endpoints.length === 1 ? endpoints[0] : endpoints,
+            retryDelayMs: 1,
+          });
+          provider.reachable = new Set(reachable);
+
+          const outcome = await provider.connect().then(
+            () => 'connected',
+            (e) => e,
+          );
+          vi.restoreAllMocks();
+
+          const label = `seed ${seed}: ${count} endpoint(s), reachable [${reachable.join(', ')}]`;
+          // No endpoint is tried twice during the first pass
+          expect(new Set(provider.attempted).size, label).toBe(provider.attempted.length);
+
+          if (reachable.length > 0) {
+            expect(outcome, label).toBe('connected');
+            expect(reachable, label).toContain(provider.attempted.at(-1));
+            await provider.disconnect();
+          } else {
+            expect(outcome, label).toBeInstanceOf(MaxRetryAttemptedError);
+            expect(provider.attempted.length, label).toBe(count);
+          }
+
+          // Whatever happened, nothing keeps trying afterwards
+          const attempts = provider.attempted.length;
+          await wait(5);
+          expect(provider.attempted.length, label).toBe(attempts);
+        }
+      }, 60_000);
+
+      it(`after ready, ${CASES} cases: drops and outages always end on a live endpoint`, async () => {
+        for (let seed = 1; seed <= CASES; seed++) {
+          const random = rng(seed + 10_000);
+          const count = 2 + Math.floor(random() * 3);
+          const endpoints = Array.from({ length: count }, (_, i) => `ws://node-${i}`);
+
+          vi.spyOn(Math, 'random').mockImplementation(random);
+          const provider = newProvider({ endpoint: endpoints, retryDelayMs: 1 });
+          provider.reachable = new Set(endpoints);
+          await provider.connect();
+
+          const label = `seed ${seed + 10_000}: ${count} endpoints`;
+          const rounds = 1 + Math.floor(random() * 4);
+
+          for (let round = 0; round < rounds; round++) {
+            const current = provider.sockets.at(-1)!;
+
+            // Take a random set of endpoints down, the current one included, keep at least one up
+            const down = endpoints.filter((e) => e === current.url || random() < 0.4);
+            if (down.length === count) {
+              // Keep one other endpoint alive
+              const keep = down.filter((e) => e !== current.url);
+              down.splice(down.indexOf(keep[Math.floor(random() * keep.length)]), 1);
+            }
+            provider.reachable = new Set(endpoints.filter((e) => !down.includes(e)));
+
+            current.drop();
+            await vi.waitFor(() => expect(provider.status, label).toBe('connected'), { timeout: 2_000, interval: 2 });
+
+            const now = provider.sockets.at(-1)!;
+            expect(provider.reachable.has(now.url), label).toBe(true);
+            expect(now.url, label).not.toBe(current.url);
+          }
+
+          await provider.disconnect();
+          const attempts = provider.attempted.length;
+          await wait(5);
+          expect(provider.attempted.length, label).toBe(attempts);
+          vi.restoreAllMocks();
+        }
+      }, 60_000);
+    });
+
+    describe('sockets that never confirm a close', () => {
+      const ALIVE_2 = 'ws://alive-2';
+      const HANG = 'ws://hang';
+
+      it('moves on from a socket whose close is never confirmed (endpoint switch)', async () => {
+        const provider = newProvider({ endpoint: [ALIVE, ALIVE_2], retryDelayMs: 20 });
+        provider.reachable.add(ALIVE_2);
+        await provider.connect();
+
+        const first = provider.sockets[0];
+        first.frozen = true;
+        await provider.disconnect(true);
+
+        // Still waiting for the close confirmation
+        await wait(100);
+        expect(provider.sockets.length).toBe(1);
+
+        // Past the confirmation timeout the socket is abandoned and the other endpoint is used
+        await wait(3_100);
+        expect(first.terminated).toBe(true);
+        expect(provider.sockets.length).toBe(2);
+        expect(provider.sockets[1].url).not.toBe(first.url);
+        expect(provider.status).toBe('connected');
+
+        await provider.disconnect();
+      }, 10_000);
+
+      it('moves on when a handshake times out and its close is never confirmed', async () => {
+        vi.spyOn(Math, 'random').mockReturnValue(0);
+        const provider = newProvider({ endpoint: [HANG, ALIVE], retryDelayMs: 20, connectTimeoutMs: 100 });
+        provider.hanging.add(HANG);
+
+        await provider.connect();
+
+        expect(provider.attempted).toEqual([HANG, ALIVE]);
+        expect(provider.sockets[0].terminated).toBe(true);
+
+        await provider.disconnect();
+        vi.restoreAllMocks();
+      }, 10_000);
+
+      it('a late close event of an abandoned socket is ignored', async () => {
+        const provider = newProvider({ endpoint: [ALIVE, ALIVE_2], retryDelayMs: 20 });
+        provider.reachable.add(ALIVE_2);
+        await provider.connect();
+
+        const first = provider.sockets[0];
+        first.frozen = true;
+        await provider.disconnect(true);
+        await wait(3_200);
+        expect(provider.sockets.length).toBe(2);
+
+        // The OS finally reports the old socket closed
+        first.onclose?.({ code: 1006, reason: '' });
+        await wait(100);
+
+        expect(provider.sockets.length).toBe(2);
+        expect(provider.status).toBe('connected');
+        await provider.disconnect();
+      }, 10_000);
+    });
+
+    describe('resubscribing after a reconnect', () => {
+      const input = {
+        subname: 'chain_newHead',
+        subscribe: 'chain_subscribeNewHeads',
+        params: [],
+        unsubscribe: 'chain_unsubscribeNewHeads',
+      };
+
+      it('a resubscription the new endpoint never answers is kept for the next connection', async () => {
+        const unhandled: any[] = [];
+        const onUnhandled = (reason: any) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+
+        try {
+          const provider = newProvider({ endpoint: [ALIVE], retryDelayMs: 20, timeout: 50 });
+          provider.answering = true;
+          await provider.connect();
+          await provider.subscribe(input, () => {});
+
+          // Reconnect onto an endpoint that opens but answers nothing
+          provider.answering = false;
+          provider.sockets[0].drop();
+          // Pending requests are checked for timeouts every 5s, once the check has run the
+          // resubscription has been given up on this connection
+          await wait(6_000);
+          expect(provider.sockets[1].sent.map((r) => r.method)).toContain(input.subscribe);
+          expect(unhandled).toEqual([]);
+
+          // The next connection answers: the subscription is set up again
+          provider.answering = true;
+          provider.sockets[1].drop();
+          await wait(100);
+
+          const last = provider.sockets[provider.sockets.length - 1];
+          expect(last.sent.filter((r) => r.method === input.subscribe).length).toBe(1);
+
+          await provider.disconnect();
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+        }
+      }, 15_000);
+    });
+
+    describe('subscriptions after a reconnect', () => {
+      it('each subscription is set up once on the new connection', async () => {
+        const provider = newProvider({ endpoint: [ALIVE], retryDelayMs: 20 });
+        provider.answering = true;
+        await provider.connect();
+
+        const input = (n: number) => ({
+          subname: `sub_${n}`,
+          subscribe: `sub_subscribe${n}`,
+          params: [],
+          unsubscribe: `sub_unsubscribe${n}`,
+        });
+        await provider.subscribe(input(1), () => {});
+        await provider.subscribe(input(2), () => {});
+
+        provider.sockets[0].drop();
+        await wait(100);
+
+        const methods = provider.sockets[1].sent.map((r) => r.method).sort();
+        expect(methods).toEqual(['sub_subscribe1', 'sub_subscribe2']);
+
+        await provider.disconnect();
+      });
+    });
+
+    describe('a clean close from the server', () => {
+      it('reconnects, like any other close the app did not ask for', async () => {
+        const provider = newProvider({ endpoint: [ALIVE], retryDelayMs: 20 });
+        await provider.connect();
+
+        // The node shuts down cleanly (e.g: restart, load balancer rotation)
+        provider.sockets[0].readyState = 3;
+        provider.sockets[0].onclose?.({ code: 1000, reason: 'going away' });
+
+        await vi.waitFor(() => expect(provider.sockets.length).toBe(2));
+        await vi.waitFor(() => expect(provider.status).toBe('connected'));
+        await provider.disconnect();
+      });
+
+      it('without retry, requests fail at once instead of waiting for a connection', async () => {
+        const provider = newProvider({ endpoint: ALIVE, retryDelayMs: 0 });
+        await provider.connect();
+
+        provider.sockets[0].drop();
+
+        const outcome = await Promise.race([
+          provider.send('system_health', []).then(
+            () => 'answered',
+            () => 'failed',
+          ),
+          wait(500).then(() => 'waiting'),
+        ]);
+        expect(outcome).toBe('failed');
+        expect(provider.sockets.length).toBe(1);
+      });
+    });
+
+    describe('manual disconnect at any time', () => {
+      it('disconnect() while reconnecting resolves and stops every attempt', async () => {
+        const provider = newProvider({ endpoint: [ALIVE, DEAD_1], retryDelayMs: 20 });
+        await provider.connect();
+
+        // Every endpoint is down now, the provider cycles through them
+        provider.reachable.clear();
+        provider.sockets[provider.sockets.length - 1].drop();
+        await wait(100);
+        expect(provider.status).not.toBe('connected');
+
+        await expect(provider.disconnect()).resolves.toBeUndefined();
+        const attempts = provider.sockets.length;
+
+        await wait(200);
+        expect(provider.sockets.length).toBe(attempts);
+        expect(provider.status).toBe('disconnected');
+      });
+
+      it('disconnect() before the first connection rejects the pending connect()', async () => {
+        const provider = newProvider({ endpoint: DEAD_1, retryDelayMs: 20, connectTimeoutMs: 0 });
+        provider.hanging.add(DEAD_1);
+
+        const connecting = provider.connect().catch((e) => e);
+        await wait(20);
+        await provider.disconnect();
+
+        const error = await connecting;
+        expect(error).toBeInstanceOf(NetworkDisconnectedError);
+        expect(provider.status).toBe('disconnected');
+      });
+
+      it('disconnect(true) while reconnecting does nothing', async () => {
+        const provider = newProvider({ endpoint: [ALIVE, DEAD_1], retryDelayMs: 50 });
+        await provider.connect();
+
+        provider.reachable.clear();
+        provider.sockets[provider.sockets.length - 1].drop();
+        await wait(10);
+
+        const errors: any[] = [];
+        provider.on('error', (e) => errors.push(e));
+        await expect(provider.disconnect(true)).resolves.toBeUndefined();
+        expect(errors.filter((e) => !(e instanceof WsConnectionError))).toEqual([]);
+
+        await provider.disconnect();
+      });
+
+      it('connect() after a manual disconnect works again', async () => {
+        const provider = newProvider({ endpoint: [ALIVE, DEAD_1], retryDelayMs: 20 });
+        await provider.connect();
+        await provider.disconnect();
+
+        provider.on('error', () => {});
+        await provider.connect();
+        expect(provider.status).toBe('connected');
+        await provider.disconnect();
+      });
     });
   });
 

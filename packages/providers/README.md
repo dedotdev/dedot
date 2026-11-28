@@ -56,3 +56,10 @@ How long it keeps trying depends on `maxRetryAttempts`:
 
 Connection errors are emitted on the `error` event as `WsConnectionError`, with the endpoint in the message.
 
+Other things to know:
+
+- Any close the app did not ask for leads to a reconnect, a clean one from the server (code 1000) included. Only `disconnect()` stops the provider, and it can be called at any time, also while the provider is reconnecting.
+- When the provider drops a connection by itself (endpoint switch, connect timeout) and the close is not confirmed within 3 seconds, as happens when the network path is gone, the socket is abandoned and the provider moves on.
+- Requests sent while the provider reconnects wait for the new connection. With retrying disabled they fail at once.
+- On Node.js 22 and later, the built-in `WebSocket` keeps the TCP socket of a handshake it gave up on open (over 6 minutes in our tests), and offers no way to close it. On older Node.js versions the `ws` package is used, which closes it at once.
+
