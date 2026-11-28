@@ -1,10 +1,10 @@
-import { rpc } from '@polkadot/types-support/metadata/static-substrate';
-import staticSubstrate from '@polkadot/types-support/metadata/v15/substrate-hex';
 import { ConstantExecutor, DedotClient } from '@dedot/api';
 import { $Metadata, Metadata, PortableRegistry, RuntimeVersion, unwrapOpaqueMetadata } from '@dedot/codecs';
 import { assert, HexString, hexToU8a, isHex } from '@dedot/utils';
 import { getMetadataFromWasmRuntime } from '@dedot/wasm';
 import * as fs from 'fs';
+import staticSubstrate from './static/substrate-hex.js';
+import rpc from './static/substrate-rpc.js';
 import { DecodedMetadataInfo, ParsedResult } from './types.js';
 
 export const getRuntimeVersion = (metadata: Metadata): RuntimeVersion => {

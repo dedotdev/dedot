@@ -26,7 +26,6 @@
     "@dedot/codecs": "^1.4.0",
     "@dedot/codegen": "^1.4.0",
     "@dedot/wasm": "^0.1.0",
-    "@polkadot/types-support": "^16.5.4",
     "ora": "^9.0.0",
     "yargs": "^17.7.2"
   },

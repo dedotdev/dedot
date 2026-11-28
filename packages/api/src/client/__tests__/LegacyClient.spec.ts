@@ -1,7 +1,7 @@
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
-import staticSubstrateV16 from '@polkadot/types-support/metadata/v16/substrate-hex';
 import { SubstrateRuntimeVersion } from '@dedot/api';
 import { $Header, type Header, type RuntimeVersion, unwrapOpaqueMetadata } from '@dedot/codecs';
+import { westendMetadataV16 } from '@dedot/codecs/metadata/__tests__/shared.js';
+import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { WsProvider } from '@dedot/providers';
 import type { AnyShape } from '@dedot/shape';
 import * as $ from '@dedot/shape';
@@ -1141,7 +1141,7 @@ describe('LegacyClient', () => {
       // So hasher should be detected from metadata directly (no fallback RPC calls needed)
 
       // Create provider with V16 metadata
-      provider = new MockProvider(MockedRuntimeVersion, unwrapOpaqueMetadata(staticSubstrateV16));
+      provider = new MockProvider(MockedRuntimeVersion, westendMetadataV16);
 
       // Spy on RPC calls to verify fallback is NOT triggered
       const providerSendSpy = vi.spyOn(provider, 'send');
@@ -1152,7 +1152,7 @@ describe('LegacyClient', () => {
       expect(api.registry).toBeDefined();
 
       // Verify hasher detection from metadata worked
-      // V16 Substrate uses blake2_256
+      // Westend V16 uses blake2_256
       const testData = new Uint8Array([1, 2, 3, 4, 5]);
       const hash = api.registry.hash(testData);
       const expectedHash = blake2_256(testData);

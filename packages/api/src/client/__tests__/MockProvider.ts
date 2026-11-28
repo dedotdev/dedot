@@ -1,5 +1,5 @@
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
 import { RuntimeVersion, unwrapOpaqueMetadata } from '@dedot/codecs';
+import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import {
   ConnectionStatus,
   JsonRpcProvider,
@@ -58,7 +58,7 @@ export default class MockProvider extends EventEmitter<ProviderEvent> implements
           number: '0x1',
           stateRoot: '0x0000000000000000000000000000000000000000000000000000000000000000',
           extrinsicsRoot: '0x0000000000000000000000000000000000000000000000000000000000000000',
-          digest: { logs: [] }
+          digest: { logs: [] },
         };
       },
       state_getRuntimeVersion: () => mockedRuntimeVersion,

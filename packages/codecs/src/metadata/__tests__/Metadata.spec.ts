@@ -1,12 +1,14 @@
-import staticSubstrateV13 from '@polkadot/types-support/metadata/v13/substrate-hex';
-import staticSubstrateV14 from '@polkadot/types-support/metadata/v14/substrate-hex';
-import staticSubstrateV15 from '@polkadot/types-support/metadata/v15/substrate-hex';
 import { $Metadata, decodeOpaqueMetadata, MAGIC_NUMBER } from '@dedot/codecs';
 import { assert as shapeAssert, AssertState } from '@dedot/shape';
 import { assert, hexToString, numberToHex } from '@dedot/utils';
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import kusamaMetadataV14 from '../../extrinsic/__tests__/kusama-hex.js';
 import { notSupportedCodec } from '../Metadata.js';
 import { westendMetadataV16 } from './shared.js';
+import staticSubstrateV15 from './substrate-v15-hex.js';
+
+// Only the magic number (`meta`) and the version byte (13) are needed: decoding fails on the version.
+const metadataV13Header = '0x6d6574610d';
 
 describe('$Metadata', () => {
   it('should verify magic number', () => {
@@ -15,12 +17,12 @@ describe('$Metadata', () => {
 
   it('should not support earlier versions (< V14)', () => {
     expect(() => {
-      $Metadata.tryDecode(staticSubstrateV13);
+      $Metadata.tryDecode(metadataV13Header);
     }).toThrowError('Metadata V13 is not supported');
   });
 
   it('should decode metadata v14', () => {
-    const { metadataVersioned, version, versionNumber } = $Metadata.tryDecode(staticSubstrateV14);
+    const { metadataVersioned, version, versionNumber } = $Metadata.tryDecode(kusamaMetadataV14);
 
     expect(version).toEqual('V14');
     expect(versionNumber).toEqual(14);

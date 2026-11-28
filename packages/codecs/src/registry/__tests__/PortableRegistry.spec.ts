@@ -1,13 +1,13 @@
-import staticSubstrate from '@polkadot/types-support/metadata/static-substrate';
 import * as $ from '@dedot/shape';
 import * as util from 'util';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { $Metadata } from '../../metadata/index.js';
+import staticSubstrate from '../../metadata/__tests__/substrate-v15-hex.js';
+import { $Metadata, unwrapOpaqueMetadata } from '../../metadata/index.js';
 import { PortableRegistry } from '../PortableRegistry.js';
 
 describe('PortableRegistry', () => {
   describe('with metadata', () => {
-    const metadata = $Metadata.tryDecode(staticSubstrate);
+    const metadata = $Metadata.tryDecode(unwrapOpaqueMetadata(staticSubstrate));
     let registry: PortableRegistry;
 
     beforeEach(() => {
