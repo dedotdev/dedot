@@ -127,21 +127,32 @@ const fail = (reason) => {
 
 report();
 
-for (const pkg of packages) {
+// Check every package before publishing any, so a broken build can't leave a half-published
+// version behind.
+const dists = packages.map((pkg) => {
   const distDir = path.join(pkg.location, 'dist');
   const distPkgPath = path.join(distDir, 'package.json');
 
   if (!fs.existsSync(distPkgPath)) {
     console.error(`${pkg.name}: ${distPkgPath} is missing, run "yarn build && yarn copy-files-to-dist" first`);
-    process.exit(1);
+    fail('preflight');
   }
 
   const distPkg = JSON.parse(fs.readFileSync(distPkgPath, 'utf8'));
   if (distPkg.version !== version) {
     console.error(`${pkg.name}: dist/package.json has version ${distPkg.version}, expected ${version}`);
-    process.exit(1);
+    fail('preflight');
+  }
+  // Without gitHead a published version can't be tagged or safely resumed later
+  if (!distPkg.gitHead && !dryRun) {
+    console.error(`${pkg.name}: dist/package.json has no gitHead (was git available to copy-files-to-dist?)`);
+    fail('preflight');
   }
 
+  return { pkg, distDir, distPkg };
+});
+
+for (const { pkg, distDir, distPkg } of dists) {
   const existing = viewPublished(pkg.name);
   if (existing) {
     checkSameCommit(pkg.name, existing, distPkg.gitHead);

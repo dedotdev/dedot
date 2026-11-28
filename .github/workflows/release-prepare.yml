@@ -139,8 +139,15 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -am "chore(release): v${VERSION}"
 
-          # The branch belongs to this workflow: a re-run (e.g. after a failed `gh pr create`)
-          # replaces it, and an open PR for it is reused.
+          # A re-run (e.g. after a failed `gh pr create`) replaces the branch and reuses its open PR,
+          # but never discards commits someone else pushed to it.
+          if git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2> /dev/null; then
+            OTHERS=$(git log "origin/main..origin/${BRANCH}" --format='%ae' | grep -vx '41898282+github-actions\[bot\]@users.noreply.github.com' || true)
+            if [ -n "$OTHERS" ]; then
+              echo "::error::${BRANCH} has commits by others (${OTHERS//$'\n'/, }). Not overwriting it: merge or close its PR, or delete the branch, then re-run."
+              exit 1
+            fi
+          fi
           git push --force origin "$BRANCH"
 
           EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')

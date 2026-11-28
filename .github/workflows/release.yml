@@ -3,16 +3,19 @@
 # Modes:
 #   release  - publishes the version committed in lerna.json (bump it first with the
 #              "Prepare release" workflow and merge its PR). Runs on main only. Stable versions go
-#              to the `latest` dist-tag, prereleases (e.g. 1.5.0-rc.0) to `next`. Afterwards
-#              creates the vX.Y.Z tag and a GitHub release with generated notes.
+#              to the `latest` dist-tag, prereleases to their preid (1.5.0-rc.0 → `rc`).
+#              Afterwards creates the vX.Y.Z tag and a GitHub release with generated notes.
 #   snapshot - publishes the selected branch as <next patch>-next.<sha>.0 under the `next`
 #              dist-tag (what `yarn publish:next` did). Nothing is committed or tagged.
 #
 # Re-running is safe: versions already on npm are skipped, and the tag/release is created only
 # if missing.
 #
-# Each package's trusted publisher on npmjs.com must name this file (release.yml) and the
-# `npm-release` environment. See RELEASING.md.
+# Security: npm trusts this file name plus the environment, and anyone with write access can edit
+# this file on a branch. The real guards are therefore the environments' protection rules:
+# `npm-release` must be restricted to the main branch, and `npm-snapshot` (which may run on any
+# branch) must require a reviewer. Each package needs a trusted publisher for each environment.
+# See RELEASING.md.
 
 name: Release
 
@@ -47,7 +50,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: npm-release
+    environment: ${{ inputs.mode == 'snapshot' && 'npm-snapshot' || 'npm-release' }}
     permissions:
       contents: write # create the tag and GitHub release
       id-token: write # npm trusted publishing (OIDC) and provenance
@@ -92,7 +95,18 @@ jobs:
           MODE: ${{ inputs.mode }}
         run: |
           VERSION=$(node -p "require('./lerna.json').version")
-          if [[ "$VERSION" == *-* ]]; then DIST_TAG=next; else DIST_TAG=latest; fi
+          if [ "$MODE" = "snapshot" ]; then
+            DIST_TAG=next
+          elif [[ "$VERSION" == *-* ]]; then
+            # Prereleases go to their own tag (1.5.0-rc.0 → rc), so snapshots on `next` don't replace them
+            PREID=$(echo "${VERSION#*-}" | cut -d. -f1)
+            if [[ -z "$PREID" || "$PREID" =~ ^[0-9]+$ || "$PREID" = "next" || "$PREID" = "latest" ]]; then
+              PREID=prerelease
+            fi
+            DIST_TAG=$PREID
+          else
+            DIST_TAG=latest
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "dist-tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
           echo "Publishing ${VERSION} under dist-tag ${DIST_TAG} (${MODE})"
@@ -136,9 +150,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
         run: |
-          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          # Exists, missing, or error: only "release not found" may lead to creating it
+          if VIEW_ERR=$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" 2>&1 > /dev/null); then
             echo "Release v${VERSION} already exists"
             exit 0
+          elif ! grep -qi "release not found" <<< "$VIEW_ERR"; then
+            echo "::error::Could not check whether release v${VERSION} exists: ${VIEW_ERR}"
+            exit 1
           fi
           # Only tag this commit if it is what went to npm: copy-files-to-dist records the
           # commit as gitHead. Guards against a version published by hand from another commit.
