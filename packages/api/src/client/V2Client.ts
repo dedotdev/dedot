@@ -121,6 +121,26 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     return this._txBroadcaster;
   }
 
+  async #refreshSupportedMethods() {
+    let rpcMethods: string[];
+    try {
+      rpcMethods = (await this.rpc.rpc_methods()).methods;
+    } catch {
+      // Not every node exposes rpc_methods, keep what we know
+      return;
+    }
+
+    const archive = new Archive(this, { rpcMethods });
+    this._archive = (await archive.supported()) ? archive : undefined;
+    if (this._archive) {
+      this.chainHead.withArchive(this._archive);
+    } else {
+      this.chainHead.clearArchive();
+    }
+
+    this._txBroadcaster = (await this.#initializeTxBroadcaster(rpcMethods)) ?? this._txBroadcaster;
+  }
+
   async #initializeTxBroadcaster(rpcMethods: string[]): Promise<TxBroadcaster | undefined> {
     const tx = new Transaction(this, { rpcMethods });
     if (await tx.supported()) return tx;
@@ -160,6 +180,10 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
       this._txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
       this._blockExplorer = new V2BlockExplorer(this);
+    } else {
+      // Reconnected, possibly to a different node: what it supports can differ (e.g: an
+      // endpoint without archive_*), so look again instead of relying on the previous node
+      await this.#refreshSupportedMethods();
     }
 
     // Fetching node information
@@ -260,6 +284,10 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     if (!stalingDetectionFn) return;
 
     this.chainHead.on('bestBlock', stalingDetectionFn);
+
+    // Arm the watchdog immediately after initialization so an endpoint that stops
+    // producing blocks right after connecting is still detected (don't wait for the next block)
+    stalingDetectionFn();
   }
 
   protected override async beforeDisconnect(): Promise<void> {
@@ -268,6 +296,8 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
   protected override cleanUp() {
     super.cleanUp();
+    // Operations waiting for a reconnection would otherwise wait forever
+    this._chainHead?.abortReconnection();
     this._chainHead = undefined;
     this._chainSpec = undefined;
     this._archive = undefined;

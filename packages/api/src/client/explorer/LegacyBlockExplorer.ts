@@ -100,7 +100,7 @@ export class LegacyBlockExplorer implements BlockExplorer {
       .chain_subscribeNewHeads((header: Header) => {
         if (done) {
           // Unsubscribe was called before subscription completed
-          unsub && unsub();
+          unsub && unsub().catch(noop);
           return;
         }
 
@@ -127,6 +127,9 @@ export class LegacyBlockExplorer implements BlockExplorer {
       })
       .then((rpcUnsub: Unsub) => {
         unsub = rpcUnsub;
+      })
+      .catch((error: any) => {
+        console.error('Error subscribing to new blocks:', error);
       });
 
     // Immediately set unsub wrapper to prevent race conditions
@@ -160,7 +163,7 @@ export class LegacyBlockExplorer implements BlockExplorer {
       .chain_subscribeFinalizedHeads((header: Header) => {
         if (done) {
           // Unsubscribe was called before subscription completed
-          unsub && unsub();
+          unsub && unsub().catch(noop);
           return;
         }
 
@@ -186,6 +189,9 @@ export class LegacyBlockExplorer implements BlockExplorer {
       })
       .then((rpcUnsub: Unsub) => {
         unsub = rpcUnsub;
+      })
+      .catch((error: any) => {
+        console.error('Error subscribing to new blocks:', error);
       });
 
     // Immediately set unsub wrapper to prevent race conditions

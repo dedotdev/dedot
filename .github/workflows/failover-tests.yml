@@ -1,0 +1,59 @@
+name: Failover Battle Tests
+
+# Endpoint failover under injected faults (e2e/failover), against public Polkadot endpoints.
+# Two different providers on purpose: switching between nodes that support different RPC methods
+# is part of what is tested.
+
+on:
+  pull_request:
+    paths:
+      - 'packages/providers/src/**'
+      - 'packages/api/src/client/**'
+      - 'packages/api/src/json-rpc/**'
+      - 'e2e/failover/**'
+      - '.github/workflows/failover-tests.yml'
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      chaos_minutes:
+        description: 'Minutes of random faults per client kind (0 = skip the chaos run)'
+        default: '0'
+      chaos_seed:
+        description: 'Seed of the random fault schedule'
+        default: '42'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FAILOVER_UPSTREAMS: 'wss://rpc.polkadot.io,wss://polkadot-rpc.publicnode.com'
+
+jobs:
+  failover-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18.x uses the `ws` package, 22.x the WebSocket built into Node
+        node-version: [18.x, 22.x]
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v3
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'yarn'
+      - run: yarn install --immutable
+      - name: Run failover tests
+        run: yarn workspace e2e-failover run e2e:test
+      - name: Run chaos test
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.chaos_minutes != '0')
+        env:
+          FAILOVER_CHAOS_MINUTES: ${{ inputs.chaos_minutes || '10' }}
+          FAILOVER_CHAOS_SEED: ${{ inputs.chaos_seed || github.run_number }}
+        run: yarn workspace e2e-failover run e2e:test src/tests/4-chaos.spec.ts
