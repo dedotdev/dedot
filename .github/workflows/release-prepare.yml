@@ -1,0 +1,113 @@
+# Step 1 of a stable release: bumps the version of every public package (fixed mode, via lerna)
+# and opens a "chore(release): vX.Y.Z" pull request against main.
+#
+# Merge the PR, then run the "Release" workflow (mode: release) on main to publish.
+#
+# Needs "Allow GitHub Actions to create and approve pull requests" under
+# Settings → Actions → General → Workflow permissions.
+
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump'
+        type: choice
+        options: [patch, minor, major, prepatch, preminor, premajor, prerelease, custom]
+        default: patch
+      version:
+        description: 'Exact version, used only when bump is "custom" (e.g. 1.5.0 or 2.0.0-rc.0)'
+        type: string
+        required: false
+      preid:
+        description: 'Prerelease identifier for pre* bumps (e.g. rc, beta)'
+        type: string
+        default: rc
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open the release PR
+      actions: write # start the test workflow on the release branch
+
+    steps:
+      - name: Check branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow on main (selected: ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.x
+
+      - run: yarn install --immutable
+
+      - name: Bump versions
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.version }}
+          PREID: ${{ inputs.preid }}
+        run: |
+          if [ "$BUMP" = "custom" ]; then
+            if [ -z "$CUSTOM_VERSION" ]; then
+              echo "::error::Set the version input when bump is custom"
+              exit 1
+            fi
+            TARGET="$CUSTOM_VERSION"
+          else
+            TARGET="$BUMP"
+          fi
+
+          PREID_ARGS=()
+          if [[ "$BUMP" == pre* ]]; then
+            PREID_ARGS=(--preid "$PREID")
+          fi
+
+          npx lerna version "$TARGET" "${PREID_ARGS[@]}" \
+            --force-publish --no-private \
+            --no-git-tag-version --no-push --yes
+
+          # lerna does not refresh yarn.lock for the bumped workspace versions
+          yarn install --mode=update-lockfile
+
+          VERSION=$(node -p "require('./lerna.json').version")
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BRANCH="release/v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -am "chore(release): v${VERSION}"
+          git push origin "$BRANCH"
+
+          gh pr create --base main --head "$BRANCH" \
+            --title "chore(release): v${VERSION}" \
+            --body "Bumps all public packages to \`${VERSION}\`.
+
+          After merging, run the **Release** workflow on \`main\` with mode \`release\` to publish to npm, tag \`v${VERSION}\` and create the GitHub release.
+
+          _Opened by the Prepare release workflow, run by @${{ github.actor }}._"
+
+          # Pull requests opened with GITHUB_TOKEN do not trigger pull_request workflows,
+          # so start the unit tests on the branch explicitly.
+          gh workflow run run-tests.yml --ref "$BRANCH"

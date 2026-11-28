@@ -1,0 +1,135 @@
+# Publishes all public dedot packages to npm with npm trusted publishing (OIDC): no NPM_TOKEN.
+#
+# Modes:
+#   release  - publishes the version committed in lerna.json (bump it first with the
+#              "Prepare release" workflow and merge its PR). Runs on main only. Stable versions go
+#              to the `latest` dist-tag, prereleases (e.g. 1.5.0-rc.0) to `next`. Afterwards
+#              creates the vX.Y.Z tag and a GitHub release with generated notes.
+#   snapshot - publishes the selected branch as <next patch>-next.<sha>.0 under the `next`
+#              dist-tag (what `yarn publish:next` did). Nothing is committed or tagged.
+#
+# Re-running is safe: versions already on npm are skipped, and the tag/release is created only
+# if missing.
+#
+# Each package's trusted publisher on npmjs.com must name this file (release.yml) and the
+# `npm-release` environment. See RELEASING.md.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'release = publish the version in lerna.json (main only); snapshot = publish this branch as x.y.z-next.<sha>.0'
+        type: choice
+        options: [release, snapshot]
+        default: release
+      dry-run:
+        description: 'Build and run npm publish --dry-run, without publishing or tagging'
+        type: boolean
+        default: false
+      skip-tests:
+        description: 'Skip unit tests'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-release
+    permissions:
+      contents: write # create the tag and GitHub release
+      id-token: write # npm trusted publishing (OIDC) and provenance
+
+    steps:
+      - name: Check branch
+        if: inputs.mode == 'release' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are published from main only (selected: ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm >= 11.5.1
+      - name: Update npm
+        run: npm install -g npm@^11.5.1 && npm --version
+
+      - run: yarn install --immutable
+
+      - name: Set snapshot version
+        if: inputs.mode == 'snapshot'
+        run: |
+          npx lerna version prepatch \
+            --preid "next.$(git rev-parse --short=8 HEAD)" \
+            --force-publish --no-private \
+            --no-git-tag-version --no-push --yes
+
+      - name: Resolve version and dist-tag
+        id: version
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          VERSION=$(node -p "require('./lerna.json').version")
+          if [[ "$VERSION" == *-* ]]; then DIST_TAG=next; else DIST_TAG=latest; fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dist-tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ${VERSION} under dist-tag ${DIST_TAG} (${MODE})"
+
+          if [ "$MODE" = "release" ] && git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
+            # A tag on another commit means this version was already released from elsewhere.
+            TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}" | head -1 | cut -f1)
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag v${VERSION} already exists on ${TAG_SHA}. Bump the version with the Prepare release workflow first."
+              exit 1
+            fi
+          fi
+
+      - run: yarn build
+
+      - name: Unit tests
+        if: ${{ !inputs.skip-tests }}
+        run: yarn test
+
+      - run: yarn copy-files-to-dist
+
+      - name: Publish to npm
+        run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.dist-tag }}" ${{ inputs.dry-run && '--dry-run' || '' }}
+
+      - name: Create tag and GitHub release
+        if: inputs.mode == 'release' && !inputs.dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+        run: |
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release v${VERSION} already exists"
+            exit 0
+          fi
+          if [ "$DIST_TAG" = "latest" ]; then FLAG=--latest; else FLAG=--prerelease; fi
+          gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v${VERSION}" --generate-notes "$FLAG"
+
+      - name: Summary
+        if: always() && steps.version.outputs.version
+        run: |
+          {
+            echo "### ${{ inputs.dry-run && 'Dry run: ' || '' }}dedot ${{ steps.version.outputs.version }} → \`${{ steps.version.outputs.dist-tag }}\`"
+            echo ""
+            echo "\`npm i dedot@${{ steps.version.outputs.version }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

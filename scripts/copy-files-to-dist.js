@@ -19,6 +19,11 @@ const main = () => {
       filePath = path.resolve(currentDir, '../..', file);
     }
 
+    // Fall back to the root LICENSE for packages without their own
+    if (file === 'LICENSE' && !fs.existsSync(filePath)) {
+      filePath = path.resolve(currentDir, '../..', file);
+    }
+
     if (!fs.existsSync(filePath)) {
       return;
     }
@@ -30,6 +35,9 @@ const main = () => {
       pkgJson.main = './cjs/index.js';
       pkgJson.module = './index.js';
       pkgJson.types = './index.d.ts';
+
+      // dist is already the publish root; npm warns on the unknown `directory` key
+      if (pkgJson.publishConfig) delete pkgJson.publishConfig.directory;
 
       if (pkgJson.name === '@dedot/cli') {
         pkgJson.main = './index.js';
