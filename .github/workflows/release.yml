@@ -166,11 +166,17 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
           OUTCOME: ${{ steps.publish.outcome }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+          PUBLISHED_NAMES: ${{ steps.publish.outputs.published-names }}
           TAG_OUTCOME: ${{ steps.tag.outcome }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
           {
-            if [ "$OUTCOME" != "success" ]; then
+            if [ "$OUTCOME" != "success" ] && [ "${PUBLISHED:-0}" != "0" ]; then
+              echo "### ⚠️ dedot ${VERSION} was partially published"
+              echo ""
+              echo "Already on npm: ${PUBLISHED_NAMES}. Use **Re-run failed jobs** to finish; don't bump the version."
+            elif [ "$OUTCOME" != "success" ]; then
               echo "### ❌ dedot ${VERSION} was not published (publish step: ${OUTCOME:-skipped})"
             elif [ "$DRY_RUN" = "true" ]; then
               echo "### Dry run: dedot ${VERSION} → \`${DIST_TAG}\` (nothing published)"

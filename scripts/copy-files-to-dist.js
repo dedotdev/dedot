@@ -213,9 +213,13 @@ const main = () => {
       toRemove.forEach((file) => fs.rmSync(distFile(file), { force: true }));
 
       fs.renameSync(distFile('cjs/dirname.cjs'), distFile('cjs/dirname.js'));
-    } else if (fs.existsSync(distFile('dirname.cjs')) || !fs.existsSync(distFile('cjs/dirname.js'))) {
-      // Neither the fresh build output nor the result of a previous run
-      throw new Error('@dedot/codegen: dist/cjs/dirname.cjs is missing, the CJS build looks broken');
+    } else {
+      // Already processed only if cjs/dirname.js is the CJS variant (uses __dirname), not ESM
+      const cjsDirname = distFile('cjs/dirname.js');
+      const processed = fs.existsSync(cjsDirname) && !fs.readFileSync(cjsDirname, 'utf8').includes('import.meta');
+      if (!processed) {
+        throw new Error('@dedot/codegen: dist/cjs/dirname.cjs is missing, the CJS build looks broken');
+      }
     }
   }
 };

@@ -108,6 +108,15 @@ console.log(`Publishing ${packages.length} packages at ${version} with dist-tag 
 const published = [];
 const skipped = [];
 
+// Report progress to the workflow on every exit, including failures partway through
+process.on('exit', () => {
+  if (!process.env.GITHUB_OUTPUT) return;
+  fs.appendFileSync(
+    process.env.GITHUB_OUTPUT,
+    `version=${version}\npublished=${dryRun ? 0 : published.length}\npublished-names=${published.join(' ')}\n`,
+  );
+});
+
 for (const pkg of packages) {
   const distDir = path.join(pkg.location, 'dist');
   const distPkgPath = path.join(distDir, 'package.json');
@@ -163,7 +172,3 @@ console.log(
   `\nDone: ${published.length} ${dryRun ? 'would be published (dry run)' : 'published'}, ` +
     `${skipped.length} already on the registry.`,
 );
-
-if (process.env.GITHUB_OUTPUT) {
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\npublished=${dryRun ? 0 : published.length}\n`);
-}
