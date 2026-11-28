@@ -55,6 +55,8 @@ Found by these specs while battle-testing PR #750. "On main" means the same spec
 | F-8 | A clean server close (1000) did not reconnect; queries then failed with `Websocket connection is not connected`. | both | yes | Fixed: only `disconnect()` stops the provider. |
 | F-9 | Every reconnect sent each subscription twice, leaving an orphan subscription on the node. | both | yes, since #691 | Fixed. |
 | F-10 | When initialization failed on every endpoint, `connect()` rejected but the connection stayed open and nothing could close it after `DedotClient.new()` threw. | both | yes | Fixed: a failed `connect()` disconnects. |
+| F-11 | v2: a query sent as a chainHead `stop` arrived failed with `Block hash ... is not pinned`: the new follow no longer pins the old best block. | v2 | yes | Fixed: a query that names no block runs again on the new best block. |
+| F-12 | Node 22's built-in `WebSocket` reports a refused connection with an error and never fires `close`, so each dead endpoint cost `connectTimeoutMs` + 3s (33s by default). | both | the wait was forever | Fixed: a socket that errors before opening is handled as closed after 500ms. |
 
 ## Chaos run
 

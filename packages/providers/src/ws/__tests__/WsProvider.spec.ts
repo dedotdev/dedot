@@ -380,9 +380,14 @@ describe('WsProvider', () => {
         reachable: boolean,
         hanging = false,
         private answering: () => boolean = () => false,
+        errorOnly = false,
       ) {
         setTimeout(() => {
-          if (hanging) {
+          if (errorOnly) {
+            // Node.js 22's built-in WebSocket reports a refused connection with an error only
+            this.readyState = 3;
+            this.onerror?.({ type: 'error' });
+          } else if (hanging) {
             // The handshake is never answered
             this.frozen = true;
           } else if (reachable) {
@@ -431,6 +436,8 @@ describe('WsProvider', () => {
     class FakeNetworkProvider extends WsProvider {
       reachable = new Set<string>([ALIVE]);
       hanging = new Set<string>();
+      // Endpoints whose failed sockets fire an error and never a close event
+      errorOnly = new Set<string>();
       // Whether the endpoints answer requests
       answering = false;
       sockets: FakeSocket[] = [];
@@ -441,6 +448,7 @@ describe('WsProvider', () => {
           this.reachable.has(endpoint),
           this.hanging.has(endpoint),
           () => this.answering,
+          this.errorOnly.has(endpoint),
         );
         this.sockets.push(socket);
         return socket;
@@ -704,6 +712,33 @@ describe('WsProvider', () => {
         expect(provider.status).toBe('connected');
         await provider.disconnect();
       }, 10_000);
+    });
+
+    describe('sockets that fail without a close event', () => {
+      it('moves on to the next endpoint shortly after the error', async () => {
+        vi.spyOn(Math, 'random').mockReturnValue(0);
+        // A connect timeout that would take much longer, to be sure it is not what moves on
+        const provider = newProvider({ endpoint: [DEAD_1, ALIVE], retryDelayMs: 20, connectTimeoutMs: 30_000 });
+        provider.errorOnly.add(DEAD_1);
+
+        const startedAt = Date.now();
+        await provider.connect();
+
+        expect(provider.attempted).toEqual([DEAD_1, ALIVE]);
+        expect(Date.now() - startedAt).toBeLessThan(2_000);
+
+        await provider.disconnect();
+        vi.restoreAllMocks();
+      });
+
+      it('rejects the first connect() in time when the only endpoint fails that way', async () => {
+        const provider = newProvider({ endpoint: DEAD_1, retryDelayMs: 20, connectTimeoutMs: 30_000 });
+        provider.errorOnly.add(DEAD_1);
+
+        const startedAt = Date.now();
+        await expect(provider.connect()).rejects.toThrow(MaxRetryAttemptedError);
+        expect(Date.now() - startedAt).toBeLessThan(2_000);
+      });
     });
 
     describe('resubscribing after a reconnect', () => {

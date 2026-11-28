@@ -148,6 +148,13 @@ const FAILED_ENDPOINT_COOLDOWN_MS = 60_000;
 const CLOSE_CONFIRMATION_TIMEOUT_MS = 3_000;
 
 /**
+ * How long to wait for the close event after an error on a socket that is not open. Most
+ * implementations fire it right after the error, but Node.js 22's built-in WebSocket reports a
+ * refused connection with an error only, and never closes the socket.
+ */
+const CLOSE_AFTER_ERROR_TIMEOUT_MS = 500;
+
+/**
  * @name WsProvider
  * @description A JSON-RPC provider that connects to WebSocket endpoints with support for
  * single endpoint, multiple endpoints for failover, and custom endpoint selection logic.
@@ -696,24 +703,30 @@ export class WsProvider extends SubscriptionProvider {
       ws.close();
     } catch {}
 
+    // 1005 (no status) retries at once, 1006 (abnormal closure) after the retry delay
+    this.#expectClose(ws, CLOSE_CONFIRMATION_TIMEOUT_MS, immediate ? 1005 : 1006);
+  }
+
+  /**
+   * Handle `ws` as closed if its close event does not come within `timeoutMs`, so the provider
+   * never stays stuck on a socket that is gone without telling.
+   */
+  #expectClose(ws: WebSocket, timeoutMs: number, code: number) {
     this.#clearCloseConfirmationTimer();
     this.#closeConfirmationTimer = setTimeout(() => {
       this.#closeConfirmationTimer = undefined;
       // The close event came in the meantime, or a different socket is in use now
       if (this.#ws !== ws) return;
 
-      console.warn(
-        `No close confirmation from ${this.#currentEndpoint} after ${CLOSE_CONFIRMATION_TIMEOUT_MS}ms, moving on...`,
-      );
+      console.warn(`No close event from ${this.#currentEndpoint} after ${timeoutMs}ms, moving on...`);
 
       // Free the underlying socket where the implementation allows it (the `ws` package)
       try {
         (ws as any).terminate?.();
       } catch {}
 
-      // 1005 (no status) retries at once, 1006 (abnormal closure) after the retry delay
-      this.#onSocketClose({ code: immediate ? 1005 : 1006, reason: 'close not confirmed' } as CloseEvent);
-    }, CLOSE_CONFIRMATION_TIMEOUT_MS);
+      this.#onSocketClose({ code, reason: 'close not confirmed' } as CloseEvent);
+    }, timeoutMs);
   }
 
   #onSocketClose = (event: CloseEvent) => {
@@ -753,6 +766,12 @@ export class WsProvider extends SubscriptionProvider {
   #onSocketError = (error: Event) => {
     this.#lastError = new WsConnectionError(`Websocket connection error from ${this.#currentEndpoint}`, error);
     this.emit('error', this.#lastError);
+
+    // A socket that fails before opening may never fire its close event (Node.js 22)
+    const ws = this.#ws;
+    if (ws && ws.readyState !== 1 /* OPEN */) {
+      this.#expectClose(ws, CLOSE_AFTER_ERROR_TIMEOUT_MS, 1006);
+    }
   };
 
   #onSocketMessage = (message: MessageEvent<string>) => {
