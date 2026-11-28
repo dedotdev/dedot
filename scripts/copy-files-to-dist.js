@@ -1,8 +1,17 @@
+const { execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
 const filesToCopy = ['package.json', 'README.md', 'LICENSE'];
 const targetDir = 'dist';
+
+const getGitHead = () => {
+  try {
+    return execSync('git rev-parse HEAD', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return undefined;
+  }
+};
 
 const main = () => {
   if (!fs.existsSync(targetDir)) {
@@ -38,6 +47,10 @@ const main = () => {
 
       // dist is already the publish root; npm warns on the unknown `directory` key
       if (pkgJson.publishConfig) delete pkgJson.publishConfig.directory;
+
+      // Record the commit being published (lerna publish used to do this)
+      const gitHead = getGitHead();
+      if (gitHead) pkgJson.gitHead = gitHead;
 
       if (pkgJson.name === '@dedot/cli') {
         pkgJson.main = './index.js';
@@ -188,20 +201,20 @@ const main = () => {
 
   // Resolve dirname conflict issue for cjs & esm
   // TODO we should have a better way to handle this!!!
-  // Skipped when cjs/dirname.cjs is gone, i.e. this already ran on the current build.
-  if (
-    currentDir.endsWith('packages/codegen') &&
-    fs.existsSync(path.resolve(currentDir, targetDir, 'cjs/dirname.cjs'))
-  ) {
-    // remove unrelated files
-    const toRemove = ['dirname.cjs', 'dirname.d.cts', 'cjs/dirname.js'];
+  if (currentDir.endsWith('packages/codegen')) {
+    const distFile = (file) => path.resolve(currentDir, targetDir, file);
 
-    toRemove.forEach((file) => fs.rmSync(path.resolve(currentDir, targetDir, file), { force: true }));
+    if (fs.existsSync(distFile('cjs/dirname.cjs'))) {
+      // remove unrelated files
+      const toRemove = ['dirname.cjs', 'dirname.d.cts', 'cjs/dirname.js'];
 
-    fs.renameSync(
-      path.resolve(currentDir, targetDir, 'cjs/dirname.cjs'),
-      path.resolve(currentDir, targetDir, 'cjs/dirname.js'),
-    );
+      toRemove.forEach((file) => fs.rmSync(distFile(file), { force: true }));
+
+      fs.renameSync(distFile('cjs/dirname.cjs'), distFile('cjs/dirname.js'));
+    } else if (fs.existsSync(distFile('dirname.cjs')) || !fs.existsSync(distFile('cjs/dirname.js'))) {
+      // Neither the fresh build output nor the result of a previous run
+      throw new Error('@dedot/codegen: dist/cjs/dirname.cjs is missing, the CJS build looks broken');
+    }
   }
 };
 

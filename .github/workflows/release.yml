@@ -93,14 +93,21 @@ jobs:
           echo "dist-tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
           echo "Publishing ${VERSION} under dist-tag ${DIST_TAG} (${MODE})"
 
-          if [ "$MODE" = "release" ] && git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
+          if [ "$MODE" = "release" ]; then
             # A tag on another commit means this version was already released from elsewhere.
+            # ls-remote exits 2 when the tag does not exist; anything else non-zero is an error.
             # For an annotated tag, the ^{} line holds the commit; the plain line holds the tag object.
-            TAG_REFS=$(git ls-remote --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}")
-            TAG_SHA=$(echo "$TAG_REFS" | grep '\^{}$' | cut -f1)
-            if [ -z "$TAG_SHA" ]; then TAG_SHA=$(echo "$TAG_REFS" | head -1 | cut -f1); fi
-            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
-              echo "::error::Tag v${VERSION} already exists on ${TAG_SHA}. Bump the version with the Prepare release workflow first."
+            STATUS=0
+            TAG_REFS=$(git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}") || STATUS=$?
+            if [ "$STATUS" = "0" ]; then
+              TAG_SHA=$(echo "$TAG_REFS" | grep '\^{}$' | cut -f1)
+              if [ -z "$TAG_SHA" ]; then TAG_SHA=$(echo "$TAG_REFS" | head -1 | cut -f1); fi
+              if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+                echo "::error::Tag v${VERSION} already exists on ${TAG_SHA}. Bump the version with the Prepare release workflow first."
+                exit 1
+              fi
+            elif [ "$STATUS" != "2" ]; then
+              echo "::error::Could not check whether tag v${VERSION} exists (git ls-remote exited ${STATUS})"
               exit 1
             fi
           fi
@@ -123,18 +130,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
-          PUBLISHED: ${{ steps.publish.outputs.published }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release v${VERSION} already exists"
             exit 0
           fi
-          # Nothing was published by this run, so this commit may not be what went to npm
-          # (e.g. the version was published by hand from another commit). Only a re-run of the
-          # run that published it is trusted to tag it.
-          if [ "$PUBLISHED" = "0" ] && [ "$RUN_ATTEMPT" = "1" ]; then
-            echo "::error::v${VERSION} was already on npm before this run, so it is not tagged on ${GITHUB_SHA}. If this commit is what was published, run: gh release create v${VERSION} --target ${GITHUB_SHA} --generate-notes"
+          # Only tag this commit if it is what went to npm: copy-files-to-dist records the
+          # commit as gitHead. Guards against a version published by hand from another commit.
+          # Retry: the registry can take a moment to serve a version that was just published.
+          NPM_GIT_HEAD=""
+          for attempt in 1 2 3 4 5 6; do
+            NPM_GIT_HEAD=$(npm view "dedot@${VERSION}" gitHead 2> /dev/null || true)
+            [ -n "$NPM_GIT_HEAD" ] && break
+            sleep 10
+          done
+          if [ "$NPM_GIT_HEAD" != "$GITHUB_SHA" ]; then
+            echo "::error::dedot@${VERSION} on npm was published from ${NPM_GIT_HEAD:-an unknown commit}, not ${GITHUB_SHA}. Not tagging. If ${NPM_GIT_HEAD} is right, run: gh release create v${VERSION} --target ${NPM_GIT_HEAD} --generate-notes"
             exit 1
           fi
           if [ "$DIST_TAG" = "latest" ]; then FLAG=--latest; else FLAG=--prerelease; fi
@@ -143,9 +154,20 @@ jobs:
 
       - name: Summary
         if: always() && steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+          OUTCOME: ${{ steps.publish.outcome }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           {
-            echo "### ${{ inputs.dry-run && 'Dry run: ' || '' }}dedot ${{ steps.version.outputs.version }} → \`${{ steps.version.outputs.dist-tag }}\`"
-            echo ""
-            echo "\`npm i dedot@${{ steps.version.outputs.version }}\`"
+            if [ "$OUTCOME" != "success" ]; then
+              echo "### ❌ dedot ${VERSION} was not published (publish step: ${OUTCOME:-skipped})"
+            elif [ "$DRY_RUN" = "true" ]; then
+              echo "### Dry run: dedot ${VERSION} → \`${DIST_TAG}\` (nothing published)"
+            else
+              echo "### ✅ dedot ${VERSION} → \`${DIST_TAG}\`"
+              echo ""
+              echo "\`npm i dedot@${VERSION}\`"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

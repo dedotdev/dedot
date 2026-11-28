@@ -83,8 +83,9 @@ jobs:
             --force-publish --no-private \
             --no-git-tag-version --no-push --yes
 
-          # lerna does not refresh yarn.lock for the bumped workspace versions
-          yarn install --mode=update-lockfile
+          # Make sure yarn.lock has the bumped workspace versions. Yarn is immutable by default
+          # on CI, so allow the lockfile to change here.
+          yarn install --mode=update-lockfile --no-immutable
 
           VERSION=$(node -p "require('./lerna.json').version")
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
