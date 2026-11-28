@@ -117,7 +117,12 @@ jobs:
           # npm view, for every public package: a version string means it exists, E404 means it
           # doesn't, anything else is an error
           NPM_ERR=$(mktemp)
-          for PKG in $(npx lerna ls --no-private --loglevel silent); do
+          PKGS=$(npx lerna ls --no-private --loglevel silent) # assignment: fails the step under -e
+          if [ -z "$PKGS" ]; then
+            echo "::error::lerna ls listed no public packages"
+            exit 1
+          fi
+          for PKG in $PKGS; do
             NPM_STATUS=0
             NPM_OUT=$(npm view "${PKG}@${VERSION}" version 2> "$NPM_ERR") || NPM_STATUS=$?
             if [ "$NPM_STATUS" = "0" ] && [ -n "$NPM_OUT" ]; then

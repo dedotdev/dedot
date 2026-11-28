@@ -131,6 +131,14 @@ report();
 
 // Check every package before publishing any, so a broken build can't leave a half-published
 // version behind.
+const head = (() => {
+  try {
+    return run('git', ['rev-parse', 'HEAD'], { stdio: 'pipe' }).trim();
+  } catch {
+    return undefined;
+  }
+})();
+
 const dists = packages.map((pkg) => {
   const distDir = path.join(pkg.location, 'dist');
   const distPkgPath = path.join(distDir, 'package.json');
@@ -145,9 +153,12 @@ const dists = packages.map((pkg) => {
     console.error(`${pkg.name}: dist/package.json has version ${distPkg.version}, expected ${version}`);
     fail('preflight');
   }
-  // Without gitHead a published version can't be tagged or safely resumed later
-  if (!distPkg.gitHead && !dryRun) {
-    console.error(`${pkg.name}: dist/package.json has no gitHead (was git available to copy-files-to-dist?)`);
+  // Without the right gitHead a published version can't be tagged or safely resumed later
+  if (!dryRun && distPkg.gitHead !== head) {
+    console.error(
+      `${pkg.name}: dist/package.json has gitHead ${distPkg.gitHead ?? '(none)'}, but HEAD is ${head ?? '(unknown)'}. ` +
+        'Re-run "yarn copy-files-to-dist" on this commit.',
+    );
     fail('preflight');
   }
 
