@@ -126,6 +126,61 @@ describe('ChainHead', () => {
       await chainHead.unfollow();
     });
 
+    it('holds operations while the connection is down until the new follow is initialized', async () => {
+      // A provider that reconnects by itself, like WsProvider with retry enabled
+      Object.defineProperty(provider, 'retryEnabled', { value: true });
+      notifyInitializedEvent();
+      await chainHead.follow();
+
+      // The connection drops: the follow subscription and its pinned blocks are gone
+      provider.setStatus('disconnected');
+
+      let best: string | undefined;
+      const gettingBest = chainHead.bestHash().then((hash) => (best = hash));
+      await waitFor(20);
+      expect(best).toBeUndefined();
+
+      // The provider is back, the client follows again
+      const subscriptionId = 'reconnected-subscription';
+      provider.setRpcRequest('chainHead_v1_follow', () => subscriptionId);
+      provider.setStatus('connected');
+      const following = chainHead.follow(true);
+      await vi.waitFor(() => expect(providerSubscribe).toHaveBeenCalledTimes(2));
+      await providerSubscribe.mock.results[1].value;
+
+      // Still held: the new follow has not pinned anything yet
+      await waitFor(20);
+      expect(best).toBeUndefined();
+
+      provider.notify(subscriptionId, simulator.initializedEvent);
+      await following;
+      await gettingBest;
+
+      expect(best).toEqual(simulator.initializedEvent.finalizedBlockHashes.at(-1));
+      await chainHead.unfollow();
+    });
+
+    it('does not hold operations when the provider is not going to reconnect', async () => {
+      notifyInitializedEvent();
+      await chainHead.follow();
+
+      provider.setStatus('disconnected');
+      await expect(chainHead.bestHash()).resolves.toEqual(simulator.initializedEvent.finalizedBlockHashes.at(-1));
+    });
+
+    it('fails held operations when the client goes away instead of reconnecting', async () => {
+      // A provider that reconnects by itself, like WsProvider with retry enabled
+      Object.defineProperty(provider, 'retryEnabled', { value: true });
+      notifyInitializedEvent();
+      await chainHead.follow();
+
+      provider.setStatus('disconnected');
+      const gettingBest = chainHead.bestHash();
+
+      chainHead.abortReconnection();
+      await expect(gettingBest).rejects.toThrow('Disconnected while waiting for the connection to come back');
+    });
+
     it.each([1, 2])('replays a disconnected operation only once after %i early stops', async (stopCount) => {
       notifyInitializedEvent();
       await chainHead.follow();

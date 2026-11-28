@@ -14,7 +14,16 @@ import {
   OperationStorageDone,
   OperationStorageItems,
 } from '@dedot/types/json-rpc';
-import { assert, blake2_256, deferred, hexToU8a, keccak_256, stringCamelCase, stringPascalCase, u8aToHex } from '@dedot/utils';
+import {
+  assert,
+  blake2_256,
+  deferred,
+  hexToU8a,
+  keccak_256,
+  stringCamelCase,
+  stringPascalCase,
+  u8aToHex,
+} from '@dedot/utils';
 import { MockInstance } from '@vitest/spy';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { PinnedBlock } from '../../json-rpc/group/ChainHead/ChainHead.js';
@@ -80,6 +89,37 @@ describe(
 
       afterEach(async () => {
         simulator && (await simulator.cleanup());
+      });
+
+      it('re-reads what the node supports after reconnecting', async () => {
+        const api = new V2Client({ provider });
+        await api.connect();
+        expect(api.archive).toBeUndefined();
+
+        // The client reconnects to a node that also serves archive_*
+        const { methods } = await api.rpc.rpc_methods();
+        provider.setRpcRequest('rpc_methods', () => ({
+          methods: [...methods, 'archive_v1_body', 'archive_v1_header', 'archive_v1_storage'],
+        }));
+
+        const ready = new Promise((resolve) => api.once('ready', resolve));
+        provider.setStatus('disconnected');
+        simulator.notify(simulator.initializedEvent, 10);
+        provider.setStatus('connected');
+        await ready;
+
+        expect(api.archive).toBeDefined();
+
+        // And back to one that does not
+        provider.setRpcRequest('rpc_methods', () => ({ methods }));
+        const readyAgain = new Promise((resolve) => api.once('ready', resolve));
+        provider.setStatus('disconnected');
+        simulator.notify(simulator.initializedEvent, 10);
+        provider.setStatus('connected');
+        await readyAgain;
+
+        expect(api.archive).toBeUndefined();
+        await api.disconnect();
       });
 
       it('arms staling detection immediately after initialization', async () => {

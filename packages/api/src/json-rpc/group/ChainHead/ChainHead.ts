@@ -1,5 +1,10 @@
 import { $Header, BlockHash, Header, Option } from '@dedot/codecs';
-import { type JsonRpcSubscription, NetworkDisconnectedError, WsProvider } from '@dedot/providers';
+import {
+  type JsonRpcSubscription,
+  MaxRetryAttemptedError,
+  NetworkDisconnectedError,
+  WsProvider,
+} from '@dedot/providers';
 import type { AsyncMethod, Unsub } from '@dedot/types';
 import type {
   ArchiveStorageResult,
@@ -117,6 +122,9 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
    * @private
    */
   #archive?: Archive;
+  // Set while the provider reconnects after the connection dropped: operations wait for the
+  // follow on the new connection, instead of using blocks pinned on the old one
+  #reconnecting?: Deferred<void>;
 
   constructor(client: IJsonRpcClient<any>, options?: Partial<JsonRpcGroupOptions>) {
     super(client, { prefix: 'chainHead', supportedVersions: ['unstable', 'v1'], ...options });
@@ -131,6 +139,56 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     // This helps us to not accidentally putting too much stress on the JSON-RPC server, especially smoldot/light-client
     this.#operationQueue = new ThrottleQueue(this.#__unsafe__isSmoldot() ? 25 : 250);
     this.#minQueueSize = MIN_FINALIZED_QUEUE_SIZE;
+
+    this.client.provider.on('disconnected', this.#onProviderDisconnected);
+    this.client.provider.on('error', this.#onProviderError);
+  }
+
+  // The provider gave up reconnecting: operations held for the reconnection fail instead
+  #onProviderError = (error: unknown) => {
+    if (error instanceof MaxRetryAttemptedError) this.abortReconnection();
+  };
+
+  /**
+   * The connection dropped while following: the follow subscription and the pinned blocks are
+   * gone with it. Hold operations until the client follows again on the new connection
+   * (the `initialized` event), so they pick a block pinned there.
+   */
+  #onProviderDisconnected = () => {
+    if (!this.#subscriptionId || this.#reconnecting) return;
+
+    // Only worth waiting for when the provider is going to reconnect (e.g: WsProvider with retry)
+    const { provider } = this.client;
+    if ((provider as Partial<Pick<WsProvider, 'retryEnabled'>>).retryEnabled !== true) return;
+
+    const reconnecting = deferred<void>();
+    // Only has consumers when operations are waiting
+    reconnecting.promise.catch(noop);
+
+    this.#reconnecting = reconnecting;
+    this.#recovering = reconnecting;
+  };
+
+  #reconnected() {
+    const reconnecting = this.#reconnecting;
+    if (!reconnecting) return;
+
+    this.#reconnecting = undefined;
+    if (this.#recovering === reconnecting) this.#recovering = undefined;
+    reconnecting.resolve();
+  }
+
+  /**
+   * Fail the operations waiting for a reconnection, when the client goes away instead.
+   * @internal
+   */
+  abortReconnection() {
+    const reconnecting = this.#reconnecting;
+    if (!reconnecting) return;
+
+    this.#reconnecting = undefined;
+    if (this.#recovering === reconnecting) this.#recovering = undefined;
+    reconnecting.reject(new ChainHeadError('Disconnected while waiting for the connection to come back'));
   }
 
   /**
@@ -141,7 +199,7 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
    * @param archive - Archive instance to use as fallback
    * @returns this ChainHead instance for method chaining
    */
-  withArchive(archive: Archive): this {
+  withArchive(archive?: Archive): this {
     this.#archive = archive;
     return this;
   }
@@ -422,6 +480,10 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
           this.#bestHash = this.#finalizedHash;
           this.#lastBestBlockNumber = undefined; // Reset to avoid stale gap detection after recovery
         }
+
+        // Following again after the connection dropped: operations held meanwhile can go on,
+        // on blocks pinned by this follow
+        this.#reconnected();
 
         await this.#updateBlockNumbersAndParents(finalizedBlockHashes, prevPinnedBlocks);
 

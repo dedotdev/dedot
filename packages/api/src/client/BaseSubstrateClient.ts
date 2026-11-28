@@ -364,7 +364,19 @@ export abstract class BaseSubstrateClient<
       const doReject = (err: unknown) => {
         offInitError();
         offError();
-        reject(err instanceof Error ? err : new Error(String(err)));
+
+        const error = err instanceof Error ? err : new Error(String(err));
+
+        // Nothing may keep running once connect() failed: the caller might not even hold the client
+        // (e.g: `DedotClient.new()` throws). JSON-RPC v2 not being supported is left to DedotClient,
+        // which falls back to legacy JSON-RPC on the same provider.
+        if (error instanceof JsonRpcV2NotSupportedError) {
+          reject(error);
+        } else {
+          this.disconnect()
+            .catch(noop)
+            .finally(() => reject(error));
+        }
       };
 
       // @ts-ignore
@@ -555,7 +567,12 @@ export abstract class BaseSubstrateClient<
    * @description Disconnect to blockchain node
    */
   async disconnect() {
-    await this.beforeDisconnect();
+    // Saying goodbye to the node (e.g: unfollowing chainHead) needs a live connection. While the
+    // provider is reconnecting, such a request would wait for a connection that might never come.
+    if (this.provider.status === 'connected') {
+      await this.beforeDisconnect().catch((e) => console.warn('Error before disconnecting', e));
+    }
+
     await super.disconnect();
     await this.afterDisconnect();
   }

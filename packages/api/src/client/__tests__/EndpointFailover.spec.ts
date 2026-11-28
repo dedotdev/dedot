@@ -16,11 +16,25 @@ class FakeSocket {
   constructor(
     public url: string,
     private respond: Responder,
+    down = false,
   ) {
     setTimeout(() => {
+      if (down) {
+        this.readyState = 3;
+        this.onerror?.({ type: 'error' });
+        this.onclose?.({ code: 1006, reason: '' });
+        return;
+      }
+
       this.readyState = 1;
       this.onopen?.({});
     }, 0);
+  }
+
+  // Drop the connection from the remote side
+  drop() {
+    this.readyState = 3;
+    this.onclose?.({ code: 1006, reason: '' });
   }
 
   send(data: string) {
@@ -46,6 +60,8 @@ class FakeSocket {
 
 class FakeWsProvider extends WsProvider {
   sockets: FakeSocket[] = [];
+  // Every endpoint refuses connections while set
+  down = false;
 
   constructor(
     options: WsProviderOptions,
@@ -55,7 +71,7 @@ class FakeWsProvider extends WsProvider {
   }
 
   protected override createWebSocket(endpoint: string): any {
-    const socket = new FakeSocket(endpoint, this.respond);
+    const socket = new FakeSocket(endpoint, this.respond, this.down);
     this.sockets.push(socket);
     return socket;
   }
@@ -77,7 +93,7 @@ class TestClient extends BaseSubstrateClient {
   initializations = 0;
 
   constructor(provider: WsProvider) {
-    super('legacy', { provider, cacheMetadata: false, stalingDetectionTimeout: 0 });
+    super('legacy', { provider, cacheMetadata: false, stalingDetectionTimeout: 0 } as any);
   }
 
   // Same shape as the real clients: one-off setup is only done on the first initialization,
@@ -257,4 +273,81 @@ describe('Endpoint failover on initialization failures', () => {
 
     await expect(client.connect()).rejects.toThrow(MaxRetryAttemptedError);
   }, 5_000);
+});
+
+describe('A failed connect()', () => {
+  it('leaves nothing running: the connection is closed and no more attempts are made', async () => {
+    const provider = new FakeWsProvider({ endpoint: [BAD_1, BAD_2], retryDelayMs: 20 }, respond);
+    provider.on('error', () => {});
+    const client = new TestClient(provider);
+
+    await expect(client.connect()).rejects.toThrow('cannot initialize');
+
+    expect(provider.status).toBe('disconnected');
+    const attempts = provider.sockets.length;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(provider.sockets.length).toBe(attempts);
+  });
+});
+
+describe('A connect() that cannot reach any endpoint', () => {
+  it('rejects with MaxRetryAttemptedError, not with the clean-up that follows it', async () => {
+    const provider = new FakeWsProvider({ endpoint: [BAD_1, BAD_2], retryDelayMs: 20 }, respond);
+    provider.on('error', () => {});
+    provider.down = true;
+    const client = new TestClient(provider);
+
+    const error = await client.connect().catch((e) => e);
+
+    expect(error).toBeInstanceOf(MaxRetryAttemptedError);
+    expect(provider.status).toBe('disconnected');
+  });
+});
+
+describe('Disconnecting while the provider is reconnecting', () => {
+  // Like V2Client, which unfollows chainHead before disconnecting
+  class GoodbyeClient extends TestClient {
+    goodbyes = 0;
+
+    protected override async beforeDisconnect() {
+      this.goodbyes += 1;
+      await this.rpc.system_health();
+    }
+  }
+
+  it('does not wait for a connection that might never come back', async () => {
+    const provider = new FakeWsProvider({ endpoint: [GOOD], retryDelayMs: 20 }, respond);
+    provider.on('error', () => {});
+    const client = new GoodbyeClient(provider);
+    await client.connect();
+
+    // Every endpoint is down now, the provider keeps reconnecting
+    provider.down = true;
+    provider.sockets[0].drop();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(provider.status).not.toBe('connected');
+
+    const outcome = await Promise.race([
+      client.disconnect().then(() => 'disconnected'),
+      new Promise((r) => setTimeout(() => r('hung'), 1_000)),
+    ]);
+
+    expect(outcome).toBe('disconnected');
+    expect(client.goodbyes).toBe(0);
+    expect(provider.status).toBe('disconnected');
+
+    // And no more attempts afterwards
+    const attempts = provider.sockets.length;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(provider.sockets.length).toBe(attempts);
+  });
+
+  it('still says goodbye on a live connection', async () => {
+    const provider = new FakeWsProvider({ endpoint: [GOOD], retryDelayMs: 20 }, respond);
+    const client = new GoodbyeClient(provider);
+    await client.connect();
+
+    await client.disconnect();
+    expect(client.goodbyes).toBe(1);
+  });
 });
