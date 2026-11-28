@@ -92,21 +92,27 @@ jobs:
       - name: Open release PR
         env:
           GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
         run: |
           BRANCH="release/v${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
           git commit -am "chore(release): v${VERSION}"
-          git push origin "$BRANCH"
 
-          gh pr create --base main --head "$BRANCH" \
-            --title "chore(release): v${VERSION}" \
-            --body "Bumps all public packages to \`${VERSION}\`.
+          # The branch belongs to this workflow: a re-run (e.g. after a failed `gh pr create`)
+          # replaces it, and an open PR for it is reused.
+          git push --force origin "$BRANCH"
 
-          After merging, run the **Release** workflow on \`main\` with mode \`release\` to publish to npm, tag \`v${VERSION}\` and create the GitHub release.
-
-          _Opened by the Prepare release workflow, run by @${{ github.actor }}._"
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Updated the existing release PR: ${EXISTING_PR}"
+          else
+            BODY="Bumps all public packages to \`${VERSION}\`."
+            BODY+=$'\n\n'"After merging, run the **Release** workflow on \`main\` with mode \`release\` to publish to npm, tag \`v${VERSION}\` and create the GitHub release."
+            BODY+=$'\n\n'"_Opened by the Prepare release workflow, run by @${ACTOR}._"
+            gh pr create --base main --head "$BRANCH" --title "chore(release): v${VERSION}" --body "$BODY"
+          fi
 
           # Pull requests opened with GITHUB_TOKEN do not trigger pull_request workflows,
           # so start the unit tests on the branch explicitly.

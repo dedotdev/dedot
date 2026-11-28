@@ -74,8 +74,11 @@ jobs:
       - name: Set snapshot version
         if: inputs.mode == 'snapshot'
         run: |
+          SHA=$(git rev-parse --short=8 HEAD)
+          # semver forbids numeric prerelease parts with a leading zero (e.g. next.01234567)
+          if [[ "$SHA" =~ ^[0-9]+$ ]]; then SHA="g${SHA}"; fi
           npx lerna version prepatch \
-            --preid "next.$(git rev-parse --short=8 HEAD)" \
+            --preid "next.${SHA}" \
             --force-publish --no-private \
             --no-git-tag-version --no-push --yes
 
@@ -92,7 +95,10 @@ jobs:
 
           if [ "$MODE" = "release" ] && git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
             # A tag on another commit means this version was already released from elsewhere.
-            TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}" | head -1 | cut -f1)
+            # For an annotated tag, the ^{} line holds the commit; the plain line holds the tag object.
+            TAG_REFS=$(git ls-remote --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}")
+            TAG_SHA=$(echo "$TAG_REFS" | grep '\^{}$' | cut -f1)
+            if [ -z "$TAG_SHA" ]; then TAG_SHA=$(echo "$TAG_REFS" | head -1 | cut -f1); fi
             if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
               echo "::error::Tag v${VERSION} already exists on ${TAG_SHA}. Bump the version with the Prepare release workflow first."
               exit 1
@@ -108,6 +114,7 @@ jobs:
       - run: yarn copy-files-to-dist
 
       - name: Publish to npm
+        id: publish
         run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.dist-tag }}" ${{ inputs.dry-run && '--dry-run' || '' }}
 
       - name: Create tag and GitHub release
@@ -116,10 +123,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release v${VERSION} already exists"
             exit 0
+          fi
+          # Nothing was published by this run, so this commit may not be what went to npm
+          # (e.g. the version was published by hand from another commit). Only a re-run of the
+          # run that published it is trusted to tag it.
+          if [ "$PUBLISHED" = "0" ] && [ "$RUN_ATTEMPT" = "1" ]; then
+            echo "::error::v${VERSION} was already on npm before this run, so it is not tagged on ${GITHUB_SHA}. If this commit is what was published, run: gh release create v${VERSION} --target ${GITHUB_SHA} --generate-notes"
+            exit 1
           fi
           if [ "$DIST_TAG" = "latest" ]; then FLAG=--latest; else FLAG=--prerelease; fi
           gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \

@@ -54,8 +54,11 @@ if (!isPrerelease && tag !== 'latest') {
 const isPublished = (name) => {
   try {
     return run('npm', ['view', `${name}@${version}`, 'version', ...registryArgs], { stdio: 'pipe' }).trim() === version;
-  } catch {
-    return false; // E404: package or version not found
+  } catch (error) {
+    // E404: package or version not found. Anything else (network, 5xx) must not be read as
+    // "not published", or a re-run would try to publish over an existing version.
+    if (`${error.stderr}${error.stdout}`.includes('E404')) return false;
+    throw error;
   }
 };
 

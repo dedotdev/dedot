@@ -188,7 +188,11 @@ const main = () => {
 
   // Resolve dirname conflict issue for cjs & esm
   // TODO we should have a better way to handle this!!!
-  if (currentDir.endsWith('packages/codegen')) {
+  // Skipped when cjs/dirname.cjs is gone, i.e. this already ran on the current build.
+  if (
+    currentDir.endsWith('packages/codegen') &&
+    fs.existsSync(path.resolve(currentDir, targetDir, 'cjs/dirname.cjs'))
+  ) {
     // remove unrelated files
     const toRemove = ['dirname.cjs', 'dirname.d.cts', 'cjs/dirname.js'];
 

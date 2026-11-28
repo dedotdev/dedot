@@ -53,8 +53,9 @@ missing. If a broken version made it out, publish a fix rather than unpublishing
    soon after.
 
 2. **GitHub environment `npm-release`** (Settings → Environments). The first run creates it. To require
-   approval before anything is published, add required reviewers. To limit where it can run, restrict
-   deployment branches.
+   approval before anything is published, add required reviewers. Leave deployment branches
+   unrestricted if you want snapshots from feature branches: restricting the environment to `main`
+   also limits snapshots to `main` (releases are limited to `main` by the workflow itself).
 
 3. **Let Actions open PRs**: Settings → Actions → General → Workflow permissions → tick
    "Allow GitHub Actions to create and approve pull requests".
