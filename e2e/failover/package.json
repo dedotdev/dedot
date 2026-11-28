@@ -1,0 +1,13 @@
+{
+  "name": "e2e-failover",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "e2e:test": "npx vitest --watch=false --no-file-parallelism --maxWorkers=1 --minWorkers=1"
+  },
+  "dependencies": {
+    "dedot": "workspace:*",
+    "ws": "^8.18.3"
+  },
+  "license": "Apache-2.0"
+}
