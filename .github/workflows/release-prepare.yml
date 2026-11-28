@@ -1,0 +1,187 @@
+# Step 1 of a stable release: bumps the version of every public package (fixed mode, via lerna)
+# and opens a "chore(release): vX.Y.Z" pull request against main.
+#
+# Merge the PR, then run the "Release" workflow (mode: release) on main to publish.
+#
+# Needs "Allow GitHub Actions to create and approve pull requests" under
+# Settings → Actions → General → Workflow permissions.
+
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump'
+        type: choice
+        options: [patch, minor, major, prepatch, preminor, premajor, prerelease, custom]
+        default: patch
+      version:
+        description: 'Exact version, used only when bump is "custom" (e.g. 1.5.0 or 2.0.0-rc.0)'
+        type: string
+        required: false
+      preid:
+        description: 'Prerelease identifier (e.g. rc, beta). Required for prepatch/preminor/premajor; for prerelease, leave empty to keep the current one'
+        type: string
+        required: false
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open the release PR
+      actions: write # start the test workflow on the release branch
+
+    steps:
+      - name: Check branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow on main (selected: ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.x
+
+      - run: yarn install --immutable
+
+      - name: Bump versions
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.version }}
+          PREID: ${{ inputs.preid }}
+        run: |
+          if [ "$BUMP" = "custom" ]; then
+            if [ -z "$CUSTOM_VERSION" ]; then
+              echo "::error::Set the version input when bump is custom"
+              exit 1
+            fi
+            TARGET="$CUSTOM_VERSION"
+          else
+            TARGET="$BUMP"
+          fi
+
+          CURRENT=$(node -p "require('./lerna.json').version")
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v${CURRENT}" > /dev/null; then
+            echo "::warning::The current version ${CURRENT} has no v${CURRENT} tag: was it released? Bumping past it anyway."
+          fi
+
+          PREID_ARGS=()
+          if [[ "$BUMP" != pre* && -n "$PREID" ]]; then
+            echo "::error::preid only applies to pre* bumps; clear it, or put the full version in custom (e.g. 1.5.0-rc.0)"
+            exit 1
+          fi
+          if [[ "$BUMP" == pre* ]]; then
+            if [ -n "$PREID" ]; then
+              PREID_ARGS=(--preid "$PREID")
+            elif [ "$BUMP" != "prerelease" ] || [[ "$CURRENT" != *-* ]]; then
+              # Only `prerelease` on an existing prerelease can keep its identifier
+              echo "::error::Set the preid input (e.g. rc) for a ${BUMP} bump from ${CURRENT}"
+              exit 1
+            fi
+          fi
+
+          npx lerna version "$TARGET" "${PREID_ARGS[@]}" \
+            --force-publish --no-private \
+            --no-git-tag-version --no-push --yes
+
+          # Make sure yarn.lock has the bumped workspace versions. Yarn is immutable by default
+          # on CI, so allow the lockfile to change here.
+          yarn install --mode=update-lockfile --no-immutable
+
+          VERSION=$(node -p "require('./lerna.json').version")
+
+          # Catch an unusable version now rather than after the PR is merged
+          # semver as resolved by lerna, which depends on it
+          IS_GREATER=$(node -p "require(require.resolve('semver', { paths: [require.resolve('lerna')] })).gt('${VERSION}', '${CURRENT}')")
+          if [ "$IS_GREATER" != "true" ]; then
+            echo "::error::New version ${VERSION} is not greater than the current ${CURRENT}"
+            exit 1
+          fi
+          # ls-remote exits 2 when the tag does not exist; anything else non-zero is an error
+          STATUS=0
+          git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null || STATUS=$?
+          if [ "$STATUS" = "0" ]; then
+            echo "::error::Tag v${VERSION} already exists"
+            exit 1
+          elif [ "$STATUS" != "2" ]; then
+            echo "::error::Could not check whether tag v${VERSION} exists (git ls-remote exited ${STATUS})"
+            exit 1
+          fi
+          # npm view, for every public package: a version string means it exists, E404 means it
+          # doesn't, anything else is an error
+          NPM_ERR=$(mktemp)
+          PKGS=$(npx lerna ls --no-private --loglevel silent) # assignment: fails the step under -e
+          if [ -z "$PKGS" ]; then
+            echo "::error::lerna ls listed no public packages"
+            exit 1
+          fi
+          for PKG in $PKGS; do
+            NPM_STATUS=0
+            NPM_OUT=$(npm view "${PKG}@${VERSION}" version 2> "$NPM_ERR") || NPM_STATUS=$?
+            if [ "$NPM_STATUS" = "0" ] && [ -n "$NPM_OUT" ]; then
+              echo "::error::${PKG}@${VERSION} is already on npm"
+              exit 1
+            elif [ "$NPM_STATUS" != "0" ] && ! grep -q E404 "$NPM_ERR"; then
+              echo "::error::Could not check npm for ${PKG}@${VERSION}: $(cat "$NPM_ERR")"
+              exit 1
+            fi
+          done
+
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          BRANCH="release/v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -am "chore(release): v${VERSION}"
+
+          # A re-run (e.g. after a failed `gh pr create`) replaces the branch and reuses its open PR,
+          # but never discards commits someone else pushed to it.
+          STATUS=0
+          git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || STATUS=$?
+          if [ "$STATUS" != "0" ] && [ "$STATUS" != "2" ]; then
+            echo "::error::Could not check whether ${BRANCH} exists (git ls-remote exited ${STATUS})"
+            exit 1
+          fi
+          if [ "$STATUS" = "0" ]; then
+            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            OTHERS=$(git log "origin/main..origin/${BRANCH}" --format='%ae' | grep -vx '41898282+github-actions\[bot\]@users.noreply.github.com' || true)
+            if [ -n "$OTHERS" ]; then
+              echo "::error::${BRANCH} has commits by others (${OTHERS//$'\n'/, }). Not overwriting it: merge or close its PR, or delete the branch, then re-run."
+              exit 1
+            fi
+          fi
+          git push --force origin "$BRANCH"
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Updated the existing release PR: ${EXISTING_PR}"
+          else
+            BODY="Bumps all public packages to \`${VERSION}\`."
+            BODY+=$'\n\n'"After merging, run the **Release** workflow on \`main\` with mode \`release\` to publish to npm, tag \`v${VERSION}\` and create the GitHub release."
+            BODY+=$'\n\n'"_Opened by the Prepare release workflow, run by @${ACTOR}._"
+            gh pr create --base main --head "$BRANCH" --title "chore(release): v${VERSION}" --body "$BODY"
+          fi
+
+          # Pull requests opened with GITHUB_TOKEN do not trigger pull_request workflows,
+          # so start the unit tests on the branch explicitly.
+          gh workflow run run-tests.yml --ref "$BRANCH"

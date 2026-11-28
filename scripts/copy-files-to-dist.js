@@ -1,8 +1,17 @@
+const { execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
 const filesToCopy = ['package.json', 'README.md', 'LICENSE'];
 const targetDir = 'dist';
+
+const getGitHead = () => {
+  try {
+    return execSync('git rev-parse HEAD', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return undefined;
+  }
+};
 
 const main = () => {
   if (!fs.existsSync(targetDir)) {
@@ -19,6 +28,11 @@ const main = () => {
       filePath = path.resolve(currentDir, '../..', file);
     }
 
+    // Fall back to the root LICENSE for packages without their own
+    if (file === 'LICENSE' && !fs.existsSync(filePath)) {
+      filePath = path.resolve(currentDir, '../..', file);
+    }
+
     if (!fs.existsSync(filePath)) {
       return;
     }
@@ -30,6 +44,15 @@ const main = () => {
       pkgJson.main = './cjs/index.js';
       pkgJson.module = './index.js';
       pkgJson.types = './index.d.ts';
+
+      // dist is already the publish root; npm warns on the unknown `directory` key
+      if (pkgJson.publishConfig) delete pkgJson.publishConfig.directory;
+
+      // Record the commit being published (lerna publish used to do this)
+      const gitHead = getGitHead();
+      // Without git, drop the stale gitHead carried by the source package.json
+      if (gitHead) pkgJson.gitHead = gitHead;
+      else delete pkgJson.gitHead;
 
       if (pkgJson.name === '@dedot/cli') {
         pkgJson.main = './index.js';
@@ -181,15 +204,23 @@ const main = () => {
   // Resolve dirname conflict issue for cjs & esm
   // TODO we should have a better way to handle this!!!
   if (currentDir.endsWith('packages/codegen')) {
-    // remove unrelated files
-    const toRemove = ['dirname.cjs', 'dirname.d.cts', 'cjs/dirname.js'];
+    const distFile = (file) => path.resolve(currentDir, targetDir, file);
 
-    toRemove.forEach((file) => fs.rmSync(path.resolve(currentDir, targetDir, file), { force: true }));
+    if (fs.existsSync(distFile('cjs/dirname.cjs'))) {
+      // remove unrelated files
+      const toRemove = ['dirname.cjs', 'dirname.d.cts', 'cjs/dirname.js'];
 
-    fs.renameSync(
-      path.resolve(currentDir, targetDir, 'cjs/dirname.cjs'),
-      path.resolve(currentDir, targetDir, 'cjs/dirname.js'),
-    );
+      toRemove.forEach((file) => fs.rmSync(distFile(file), { force: true }));
+
+      fs.renameSync(distFile('cjs/dirname.cjs'), distFile('cjs/dirname.js'));
+    } else {
+      // Already processed only if cjs/dirname.js is the CJS variant (uses __dirname), not ESM
+      const cjsDirname = distFile('cjs/dirname.js');
+      const processed = fs.existsSync(cjsDirname) && !fs.readFileSync(cjsDirname, 'utf8').includes('import.meta');
+      if (!processed) {
+        throw new Error('@dedot/codegen: dist/cjs/dirname.cjs is missing, the CJS build looks broken');
+      }
+    }
   }
 };
 

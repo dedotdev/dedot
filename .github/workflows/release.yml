@@ -1,0 +1,232 @@
+# Publishes all public dedot packages to npm with npm trusted publishing (OIDC): no NPM_TOKEN.
+#
+# Modes:
+#   release  - publishes the version committed in lerna.json (bump it first with the
+#              "Prepare release" workflow and merge its PR). Runs on main only. Stable versions go
+#              to the `latest` dist-tag, prereleases to their preid (1.5.0-rc.0 → `rc`).
+#              Afterwards creates the vX.Y.Z tag and a GitHub release with generated notes.
+#   snapshot - publishes the selected branch as <next patch>-next.<sha>.0 (or, on a prerelease
+#              like 1.5.0-rc.0, as 1.5.0-rc.0.next.<sha>) under the `next` dist-tag (what
+#              `yarn publish:next` did). Nothing is committed or tagged.
+#
+# Re-running is safe: versions already on npm are skipped, and the tag/release is created only
+# if missing.
+#
+# Security: npm trusts this file name plus the environment, and anyone with write access can edit
+# this file on a branch. The real guards are therefore the environments' protection rules:
+# `npm-release` must be restricted to the main branch, and `npm-snapshot` (which may run on any
+# branch) must require a reviewer. Each package needs a trusted publisher for each environment.
+# See RELEASING.md.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'release = publish the version in lerna.json (main only); snapshot = publish this branch as a -next.<sha> version'
+        type: choice
+        options: [release, snapshot]
+        default: release
+      dry-run:
+        description: 'Build and run npm publish --dry-run, without publishing or tagging'
+        type: boolean
+        default: false
+      skip-tests:
+        description: 'Skip unit tests'
+        type: boolean
+        default: false
+
+# One group per mode, so a queued snapshot never replaces a queued release. Note that GitHub
+# keeps only one pending run per group: dispatching twice while a run is in progress cancels
+# the first pending one.
+concurrency:
+  group: release-${{ inputs.mode }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.mode == 'snapshot' && 'npm-snapshot' || 'npm-release' }}
+    permissions:
+      contents: write # create the tag and GitHub release
+      id-token: write # npm trusted publishing (OIDC) and provenance
+
+    steps:
+      - name: Check branch
+        if: inputs.mode == 'release' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are published from main only (selected: ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm >= 11.5.1
+      - name: Update npm
+        run: npm install -g npm@^11.5.1 && npm --version
+
+      - run: yarn install --immutable
+
+      - name: Set snapshot version
+        if: inputs.mode == 'snapshot'
+        run: |
+          SHA=$(git rev-parse --short=8 HEAD)
+          # semver forbids numeric prerelease parts with a leading zero (e.g. next.01234567)
+          if [[ "$SHA" =~ ^[0-9]+$ ]]; then SHA="g${SHA}"; fi
+          CURRENT=$(node -p "require('./lerna.json').version")
+          if [[ "$CURRENT" == *-* ]]; then
+            # On a prerelease, sort between it and the next one: 1.5.0-rc.0 < 1.5.0-rc.0.next.<sha>
+            # < 1.5.0-rc.1 < 1.5.0, whatever the preid is called.
+            TARGET=("${CURRENT}.next.${SHA}")
+          else
+            # Otherwise the next patch: 1.4.0 -> 1.4.1-next.<sha>.0
+            TARGET=(prepatch --preid "next.${SHA}")
+          fi
+          # --exact: snapshot packages pin each other, so a later snapshot can't satisfy the range
+          npx lerna version "${TARGET[@]}" --exact \
+            --force-publish --no-private \
+            --no-git-tag-version --no-push --yes
+
+      - name: Resolve version and dist-tag
+        id: version
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          VERSION=$(node -p "require('./lerna.json').version")
+          if [ "$MODE" = "snapshot" ]; then
+            DIST_TAG=next
+          elif [[ "$VERSION" == *-* ]]; then
+            # Prereleases go to their own tag (1.5.0-rc.0 → rc), so snapshots on `next` don't replace them
+            PREID=$(echo "${VERSION#*-}" | cut -d. -f1)
+            if [[ -z "$PREID" || "$PREID" =~ ^[0-9]+$ || "$PREID" = "next" || "$PREID" = "latest" ]]; then
+              PREID=prerelease
+            fi
+            DIST_TAG=$PREID
+          else
+            DIST_TAG=latest
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dist-tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ${VERSION} under dist-tag ${DIST_TAG} (${MODE})"
+
+          if [ "$MODE" = "release" ]; then
+            # A tag on another commit means this version was already released from elsewhere.
+            # ls-remote exits 2 when the tag does not exist; anything else non-zero is an error.
+            # For an annotated tag, the ^{} line holds the commit; the plain line holds the tag object.
+            STATUS=0
+            TAG_REFS=$(git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}") || STATUS=$?
+            if [ "$STATUS" = "0" ]; then
+              TAG_SHA=$(echo "$TAG_REFS" | grep '\^{}$' | cut -f1)
+              if [ -z "$TAG_SHA" ]; then TAG_SHA=$(echo "$TAG_REFS" | head -1 | cut -f1); fi
+              if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+                echo "::error::Tag v${VERSION} already exists on ${TAG_SHA}. Bump the version with the Prepare release workflow first."
+                exit 1
+              fi
+            elif [ "$STATUS" != "2" ]; then
+              echo "::error::Could not check whether tag v${VERSION} exists (git ls-remote exited ${STATUS})"
+              exit 1
+            fi
+          fi
+
+      - run: yarn build
+
+      - name: Unit tests
+        if: ${{ !inputs.skip-tests }}
+        run: yarn test
+
+      - run: yarn copy-files-to-dist
+
+      - name: Publish to npm
+        id: publish
+        env:
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          ARGS=(--tag "$DIST_TAG")
+          if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          node scripts/publish-packages.mjs "${ARGS[@]}"
+
+      - name: Create tag and GitHub release
+        id: tag
+        if: inputs.mode == 'release' && !inputs.dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+        run: |
+          # Exists, missing, or error: only "release not found" may lead to creating it
+          if VIEW_ERR=$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" 2>&1 > /dev/null); then
+            echo "Release v${VERSION} already exists"
+            exit 0
+          elif ! grep -qi "release not found" <<< "$VIEW_ERR"; then
+            echo "::error::Could not check whether release v${VERSION} exists: ${VIEW_ERR}"
+            exit 1
+          fi
+          # Only tag this commit if it is what went to npm: copy-files-to-dist records the
+          # commit as gitHead. Guards against a version published by hand from another commit.
+          # Retry: the registry can take a moment to serve a version that was just published.
+          NPM_GIT_HEAD=""
+          for attempt in $(seq 1 12); do
+            NPM_GIT_HEAD=$(npm view "dedot@${VERSION}" gitHead 2> /dev/null || true)
+            [ -n "$NPM_GIT_HEAD" ] && break
+            sleep 10
+          done
+          if [ -z "$NPM_GIT_HEAD" ]; then
+            echo "::error::Could not read the gitHead of dedot@${VERSION} from npm (not visible yet, or published without one). Not tagging; re-run the job to retry."
+            exit 1
+          fi
+          if [ "$NPM_GIT_HEAD" != "$GITHUB_SHA" ]; then
+            echo "::error::dedot@${VERSION} on npm was published from ${NPM_GIT_HEAD}, not ${GITHUB_SHA}. Not tagging. If ${NPM_GIT_HEAD} is right, run: gh release create v${VERSION} --target ${NPM_GIT_HEAD} --generate-notes"
+            exit 1
+          fi
+          if [ "$DIST_TAG" = "latest" ]; then FLAG=--latest; else FLAG=--prerelease; fi
+          gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v${VERSION}" --generate-notes "$FLAG"
+
+      - name: Summary
+        if: always() && steps.version.outputs.version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+          OUTCOME: ${{ steps.publish.outcome }}
+          ON_NPM: ${{ steps.publish.outputs.on-npm }}
+          ON_NPM_NAMES: ${{ steps.publish.outputs.on-npm-names }}
+          FAILURE: ${{ steps.publish.outputs.failure }}
+          TAG_OUTCOME: ${{ steps.tag.outcome }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          {
+            if [ "$OUTCOME" != "success" ] && [ "${ON_NPM:-0}" != "0" ]; then
+              echo "### ⚠️ dedot ${VERSION} was partially published"
+              echo ""
+              echo "Already on npm: ${ON_NPM_NAMES}."
+              if [ "$FAILURE" = "commit-mismatch" ]; then
+                echo "Another package of this version was published from a different commit: see the job log."
+              else
+                echo "Fix the cause in the job log (e.g. a package's trusted publisher), then use **Re-run failed jobs** to finish. Don't bump the version."
+              fi
+            elif [ "$OUTCOME" != "success" ]; then
+              echo "### ❌ dedot ${VERSION} was not published (publish step: ${OUTCOME:-skipped})"
+            elif [ "$DRY_RUN" = "true" ]; then
+              echo "### Dry run: dedot ${VERSION} → \`${DIST_TAG}\` (nothing published)"
+            else
+              echo "### ✅ dedot ${VERSION} → \`${DIST_TAG}\`"
+              echo ""
+              echo "\`npm i dedot@${VERSION}\`"
+              if [ "$TAG_OUTCOME" = "failure" ]; then
+                echo ""
+                echo "⚠️ Published, but creating the tag and GitHub release failed: see the job log, then re-run the job."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
