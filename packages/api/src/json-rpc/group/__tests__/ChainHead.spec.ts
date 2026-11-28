@@ -703,6 +703,46 @@ describe('ChainHead', () => {
         });
       });
 
+      it('re-runs a query without a block on the new best block when a stop unpins the old one', async () => {
+        const queries: StorageQuery[] = [{ key: '0xkey01', type: 'value' }];
+        const items = [{ key: '0xkey01', value: '0xvalue01' }];
+
+        let counter = 0;
+        provider.setRpcRequest('chainHead_v1_storage', () => {
+          counter += 1;
+          return { result: 'started', operationId: `storage0${counter}` } as MethodResponse;
+        });
+
+        // The best block is a new, not yet finalized block
+        notify(simulator.subscriptionId, simulator.nextBestBlock());
+        await waitFor();
+        const staleBest = await chainHead.bestHash();
+
+        const result = chainHead.storage(queries);
+        await vi.waitFor(() => expect(counter).toBe(1));
+
+        // The node stops the follow; the new one only pins the finalized blocks
+        const refollowed = 'refollowed-subscription';
+        provider.setRpcRequest('chainHead_v1_follow', () => refollowed);
+        notify(simulator.subscriptionId, { event: 'stop' });
+        await vi.waitFor(() => expect(providerSubscribe).toHaveBeenCalledTimes(2));
+        await providerSubscribe.mock.results[1].value;
+        provider.notify(refollowed, simulator.initializedEvent);
+
+        await vi.waitFor(() => expect(counter).toBe(2));
+        expect(chainHead.isPinned(staleBest)).toBe(false);
+        expect(providerSend).toHaveBeenLastCalledWith('chainHead_v1_storage', [
+          refollowed,
+          await chainHead.bestHash(),
+          queries,
+          null,
+        ]);
+
+        provider.notify(refollowed, { operationId: 'storage02', event: 'operationStorageItems', items });
+        provider.notify(refollowed, { operationId: 'storage02', event: 'operationStorageDone' });
+        await expect(result).resolves.toEqual(items);
+      });
+
       describe('should retry operations running on pruned block', () => {
         it('should work for chainHead_call', async () => {
           let counter = 0;

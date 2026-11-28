@@ -912,6 +912,15 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     }
   }
 
+  /**
+   * Whether an operation on the best block failed because that block is gone: pruned, or not
+   * pinned by the follow subscription anymore (after a stop or a reconnect, the new follow pins
+   * other blocks). An operation that did not ask for a specific block runs again on the new best.
+   */
+  #bestBlockMovedOn(e: unknown): boolean {
+    return e instanceof ChainHeadBlockPrunedError || e instanceof ChainHeadBlockNotPinnedError;
+  }
+
   #ensurePinnedHash(hash?: BlockHash): BlockHash {
     if (hash) {
       if (this.isPinned(hash)) {
@@ -1153,7 +1162,7 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     try {
       return await this.#tryWithArchive(operation, fallback);
     } catch (e: any) {
-      if (e instanceof ChainHeadBlockPrunedError && shouldRetryOnPrunedBlock) {
+      if (shouldRetryOnPrunedBlock && this.#bestBlockMovedOn(e)) {
         return this.body();
       }
 
@@ -1200,7 +1209,7 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     try {
       return await this.#tryWithArchive(operation, fallback);
     } catch (e: any) {
-      if (e instanceof ChainHeadBlockPrunedError && shouldRetryOnPrunedBlock) {
+      if (shouldRetryOnPrunedBlock && this.#bestBlockMovedOn(e)) {
         return this.call(func, params);
       }
 
@@ -1293,7 +1302,7 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     try {
       return await this.#tryWithArchive(operation, fallback);
     } catch (e) {
-      if (e instanceof ChainHeadBlockPrunedError && shouldRetryOnPrunedBlock) {
+      if (shouldRetryOnPrunedBlock && this.#bestBlockMovedOn(e)) {
         return await this.storage(items, childTrie);
       }
 
