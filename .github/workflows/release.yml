@@ -83,8 +83,12 @@ jobs:
           SHA=$(git rev-parse --short=8 HEAD)
           # semver forbids numeric prerelease parts with a leading zero (e.g. next.01234567)
           if [[ "$SHA" =~ ^[0-9]+$ ]]; then SHA="g${SHA}"; fi
+          # On a prerelease (1.5.0-rc.0), stay below the upcoming stable: 1.5.0-next.<sha>.0.
+          # Otherwise go to the next patch: 1.4.0 -> 1.4.1-next.<sha>.0.
+          BUMP=prepatch
+          if [[ "$(node -p "require('./lerna.json').version")" == *-* ]]; then BUMP=prerelease; fi
           # --exact: snapshot packages pin each other, so a later snapshot can't satisfy the range
-          npx lerna version prepatch --exact \
+          npx lerna version "$BUMP" --exact \
             --preid "next.${SHA}" \
             --force-publish --no-private \
             --no-git-tag-version --no-push --yes

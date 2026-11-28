@@ -154,7 +154,7 @@ const dists = packages.map((pkg) => {
     fail('preflight');
   }
   // Without the right gitHead a published version can't be tagged or safely resumed later
-  if (!dryRun && distPkg.gitHead !== head) {
+  if (!dryRun && (!head || distPkg.gitHead !== head)) {
     console.error(
       `${pkg.name}: dist/package.json has gitHead ${distPkg.gitHead ?? '(none)'}, but HEAD is ${head ?? '(unknown)'}. ` +
         'Re-run "yarn copy-files-to-dist" on this commit.',
@@ -165,10 +165,17 @@ const dists = packages.map((pkg) => {
   return { pkg, distDir, distPkg };
 });
 
-for (const { pkg, distDir, distPkg } of dists) {
+// Also check what is already on npm for every package before publishing any: a version already
+// published from another commit must stop the run before this commit adds packages to it.
+const existingByName = new Map();
+for (const { pkg, distPkg } of dists) {
   const existing = viewPublished(pkg.name);
-  if (existing) {
-    checkSameCommit(pkg.name, existing, distPkg.gitHead);
+  if (existing) checkSameCommit(pkg.name, existing, distPkg.gitHead);
+  existingByName.set(pkg.name, existing);
+}
+
+for (const { pkg, distDir, distPkg } of dists) {
+  if (existingByName.get(pkg.name)) {
     console.log(`- ${pkg.name}@${version} is already published, skipping`);
     skipped.push(pkg.name);
     report();

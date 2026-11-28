@@ -75,6 +75,9 @@ jobs:
           fi
 
           CURRENT=$(node -p "require('./lerna.json').version")
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v${CURRENT}" > /dev/null; then
+            echo "::warning::The current version ${CURRENT} has no v${CURRENT} tag: was it released? Bumping past it anyway."
+          fi
 
           PREID_ARGS=()
           if [[ "$BUMP" == pre* ]]; then
