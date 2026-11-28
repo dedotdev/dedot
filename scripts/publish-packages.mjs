@@ -10,7 +10,6 @@
 //
 // Packages are published in dependency order. A package whose version is already on the registry
 // is skipped, so a failed run can be re-run and picks up where it stopped.
-
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -87,9 +86,13 @@ for (const pkg of packages) {
   }
 
   console.log(`- publishing ${pkg.name}@${version}`);
-  run('npm', ['publish', distDir, '--access', 'public', '--tag', tag, ...registryArgs, ...(dryRun ? ['--dry-run'] : [])], {
-    stdio: 'inherit',
-  });
+  run(
+    'npm',
+    ['publish', distDir, '--access', 'public', '--tag', tag, ...registryArgs, ...(dryRun ? ['--dry-run'] : [])],
+    {
+      stdio: 'inherit',
+    },
+  );
   published.push(pkg.name);
 }
 
