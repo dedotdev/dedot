@@ -62,4 +62,3 @@ Other things to know:
 - When the provider drops a connection by itself (endpoint switch, connect timeout) and the close is not confirmed within 3 seconds, as happens when the network path is gone, the socket is abandoned and the provider moves on.
 - Requests sent while the provider reconnects wait for the new connection. With retrying disabled they fail at once.
 - On Node.js 22 and later, the built-in `WebSocket` keeps the TCP socket of a handshake it gave up on open (over 6 minutes in our tests), and offers no way to close it. On older Node.js versions the `ws` package is used, which closes it at once.
-
