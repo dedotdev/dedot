@@ -113,10 +113,12 @@ const skipped = [];
 // accurate even if the job is cancelled or times out partway through.
 const report = (failure = '') => {
   if (!process.env.GITHUB_OUTPUT) return;
+  // on-npm: everything of this version now on npm from this commit, including earlier attempts
+  const onNpm = dryRun ? [] : [...skipped, ...published];
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
     `version=${version}\npublished=${dryRun ? 0 : published.length}\n` +
-      `published-names=${published.join(' ')}\nfailure=${failure}\n`,
+      `on-npm=${onNpm.length}\non-npm-names=${onNpm.join(' ')}\nfailure=${failure}\n`,
   );
 };
 
@@ -158,6 +160,7 @@ for (const { pkg, distDir, distPkg } of dists) {
     checkSameCommit(pkg.name, existing, distPkg.gitHead);
     console.log(`- ${pkg.name}@${version} is already published, skipping`);
     skipped.push(pkg.name);
+    report();
     continue;
   }
 
@@ -179,6 +182,7 @@ for (const { pkg, distDir, distPkg } of dists) {
         checkSameCommit(pkg.name, info, distPkg.gitHead);
         console.log(`  ${pkg.name}@${version} was already published, skipping`);
         skipped.push(pkg.name);
+        report();
         continue;
       }
     }

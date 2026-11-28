@@ -114,17 +114,20 @@ jobs:
             echo "::error::Could not check whether tag v${VERSION} exists (git ls-remote exited ${STATUS})"
             exit 1
           fi
-          # npm view: a version string means it exists, E404 means it doesn't, anything else is an error
-          NPM_STATUS=0
+          # npm view, for every public package: a version string means it exists, E404 means it
+          # doesn't, anything else is an error
           NPM_ERR=$(mktemp)
-          NPM_OUT=$(npm view "dedot@${VERSION}" version 2> "$NPM_ERR") || NPM_STATUS=$?
-          if [ "$NPM_STATUS" = "0" ] && [ -n "$NPM_OUT" ]; then
-            echo "::error::dedot@${VERSION} is already on npm"
-            exit 1
-          elif [ "$NPM_STATUS" != "0" ] && ! grep -q E404 "$NPM_ERR"; then
-            echo "::error::Could not check npm for dedot@${VERSION}: $(cat "$NPM_ERR")"
-            exit 1
-          fi
+          for PKG in $(npx lerna ls --no-private --loglevel silent); do
+            NPM_STATUS=0
+            NPM_OUT=$(npm view "${PKG}@${VERSION}" version 2> "$NPM_ERR") || NPM_STATUS=$?
+            if [ "$NPM_STATUS" = "0" ] && [ -n "$NPM_OUT" ]; then
+              echo "::error::${PKG}@${VERSION} is already on npm"
+              exit 1
+            elif [ "$NPM_STATUS" != "0" ] && ! grep -q E404 "$NPM_ERR"; then
+              echo "::error::Could not check npm for ${PKG}@${VERSION}: $(cat "$NPM_ERR")"
+              exit 1
+            fi
+          done
 
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
@@ -141,7 +144,14 @@ jobs:
 
           # A re-run (e.g. after a failed `gh pr create`) replaces the branch and reuses its open PR,
           # but never discards commits someone else pushed to it.
-          if git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2> /dev/null; then
+          STATUS=0
+          git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || STATUS=$?
+          if [ "$STATUS" != "0" ] && [ "$STATUS" != "2" ]; then
+            echo "::error::Could not check whether ${BRANCH} exists (git ls-remote exited ${STATUS})"
+            exit 1
+          fi
+          if [ "$STATUS" = "0" ]; then
+            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
             OTHERS=$(git log "origin/main..origin/${BRANCH}" --format='%ae' | grep -vx '41898282+github-actions\[bot\]@users.noreply.github.com' || true)
             if [ -n "$OTHERS" ]; then
               echo "::error::${BRANCH} has commits by others (${OTHERS//$'\n'/, }). Not overwriting it: merge or close its PR, or delete the branch, then re-run."

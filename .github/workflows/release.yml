@@ -185,17 +185,17 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
           OUTCOME: ${{ steps.publish.outcome }}
-          PUBLISHED: ${{ steps.publish.outputs.published }}
-          PUBLISHED_NAMES: ${{ steps.publish.outputs.published-names }}
+          ON_NPM: ${{ steps.publish.outputs.on-npm }}
+          ON_NPM_NAMES: ${{ steps.publish.outputs.on-npm-names }}
           FAILURE: ${{ steps.publish.outputs.failure }}
           TAG_OUTCOME: ${{ steps.tag.outcome }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
           {
-            if [ "$OUTCOME" != "success" ] && [ "${PUBLISHED:-0}" != "0" ]; then
+            if [ "$OUTCOME" != "success" ] && [ "${ON_NPM:-0}" != "0" ]; then
               echo "### ⚠️ dedot ${VERSION} was partially published"
               echo ""
-              echo "Already on npm: ${PUBLISHED_NAMES}."
+              echo "Already on npm: ${ON_NPM_NAMES}."
               if [ "$FAILURE" = "commit-mismatch" ]; then
                 echo "Another package of this version was published from a different commit: see the job log."
               else
