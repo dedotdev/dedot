@@ -1942,6 +1942,18 @@ describe('ChainHead', () => {
         expect(() => chainHead.withArchive(mockArchive)).not.toThrow();
       });
 
+      it('clearArchive removes the fallback, a block that is not pinned throws again', async () => {
+        notifyInitializedEvent();
+        await chainHead.follow();
+
+        mockArchive.body.mockResolvedValue(['0xabcd1234']);
+        expect(chainHead.withArchive(mockArchive).clearArchive()).toBe(chainHead);
+        vi.spyOn(chainHead, 'isPinned').mockReturnValue(false);
+
+        await expect(chainHead.body(mockBlockHash)).rejects.toThrow(ChainHeadBlockNotPinnedError);
+        expect(mockArchive.body).not.toHaveBeenCalled();
+      });
+
       it('should work without archive (existing behavior)', () => {
         // ChainHead should work fine without archive fallback attached
         expect(chainHead).toBeDefined();

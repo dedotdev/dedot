@@ -199,8 +199,17 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
    * @param archive - Archive instance to use as fallback
    * @returns this ChainHead instance for method chaining
    */
-  withArchive(archive?: Archive): this {
+  withArchive(archive: Archive): this {
     this.#archive = archive;
+    return this;
+  }
+
+  /**
+   * Remove the Archive fallback, e.g: after reconnecting to a node that does not serve archive_*.
+   * @internal
+   */
+  clearArchive(): this {
+    this.#archive = undefined;
     return this;
   }
 

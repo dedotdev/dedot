@@ -132,7 +132,11 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
     const archive = new Archive(this, { rpcMethods });
     this._archive = (await archive.supported()) ? archive : undefined;
-    this.chainHead.withArchive(this._archive);
+    if (this._archive) {
+      this.chainHead.withArchive(this._archive);
+    } else {
+      this.chainHead.clearArchive();
+    }
 
     this._txBroadcaster = (await this.#initializeTxBroadcaster(rpcMethods)) ?? this._txBroadcaster;
   }
