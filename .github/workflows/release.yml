@@ -128,6 +128,7 @@ jobs:
         run: node scripts/publish-packages.mjs --tag "${{ steps.version.outputs.dist-tag }}" ${{ inputs.dry-run && '--dry-run' || '' }}
 
       - name: Create tag and GitHub release
+        id: tag
         if: inputs.mode == 'release' && !inputs.dry-run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,8 +148,12 @@ jobs:
             [ -n "$NPM_GIT_HEAD" ] && break
             sleep 10
           done
+          if [ -z "$NPM_GIT_HEAD" ]; then
+            echo "::error::Could not read the gitHead of dedot@${VERSION} from npm (not visible yet, or published without one). Not tagging; re-run the job to retry."
+            exit 1
+          fi
           if [ "$NPM_GIT_HEAD" != "$GITHUB_SHA" ]; then
-            echo "::error::dedot@${VERSION} on npm was published from ${NPM_GIT_HEAD:-an unknown commit}, not ${GITHUB_SHA}. Not tagging. If ${NPM_GIT_HEAD} is right, run: gh release create v${VERSION} --target ${NPM_GIT_HEAD} --generate-notes"
+            echo "::error::dedot@${VERSION} on npm was published from ${NPM_GIT_HEAD}, not ${GITHUB_SHA}. Not tagging. If ${NPM_GIT_HEAD} is right, run: gh release create v${VERSION} --target ${NPM_GIT_HEAD} --generate-notes"
             exit 1
           fi
           if [ "$DIST_TAG" = "latest" ]; then FLAG=--latest; else FLAG=--prerelease; fi
@@ -161,6 +166,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
           OUTCOME: ${{ steps.publish.outcome }}
+          TAG_OUTCOME: ${{ steps.tag.outcome }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
           {
@@ -172,5 +178,9 @@ jobs:
               echo "### ✅ dedot ${VERSION} → \`${DIST_TAG}\`"
               echo ""
               echo "\`npm i dedot@${VERSION}\`"
+              if [ "$TAG_OUTCOME" = "failure" ]; then
+                echo ""
+                echo "⚠️ Published, but creating the tag and GitHub release failed: see the job log, then re-run the job."
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"

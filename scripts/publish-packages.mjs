@@ -63,6 +63,8 @@ const viewPublished = (name) => {
     }).trim();
     if (!output) return null;
     const info = JSON.parse(output);
+    // npm prints a bare version string, not an object, when the version has no gitHead
+    if (typeof info === 'string') return info === version ? { gitHead: undefined } : null;
     return info.version === version ? { gitHead: info.gitHead } : null;
   } catch (error) {
     if (`${error.stderr}${error.stdout}`.includes('E404')) return null;
@@ -75,8 +77,15 @@ const viewPublished = (name) => {
 // commits, e.g. when a new run is started after main moved on instead of re-running the old one.
 const checkSameCommit = (name, published, expectedGitHead) => {
   if (!expectedGitHead || !published.gitHead) {
-    console.warn(`  warning: cannot tell which commit ${name}@${version} was published from`);
-    return;
+    const message = `cannot tell which commit ${name}@${version} was published from (gitHead missing ${
+      expectedGitHead ? 'on npm' : 'in dist/package.json: was git available to copy-files-to-dist?'
+    })`;
+    if (dryRun) {
+      console.warn(`  warning: ${message}`);
+      return;
+    }
+    console.error(`${name}@${version} is already on npm, but ${message}. Bump the version to release.`);
+    process.exit(1);
   }
   if (published.gitHead !== expectedGitHead) {
     console.error(

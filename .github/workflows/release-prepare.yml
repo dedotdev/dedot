@@ -74,6 +74,8 @@ jobs:
             TARGET="$BUMP"
           fi
 
+          CURRENT=$(node -p "require('./lerna.json').version")
+
           PREID_ARGS=()
           if [[ "$BUMP" == pre* ]]; then
             if [ -z "$PREID" ]; then
@@ -92,6 +94,21 @@ jobs:
           yarn install --mode=update-lockfile --no-immutable
 
           VERSION=$(node -p "require('./lerna.json').version")
+
+          # Catch an unusable version now rather than after the PR is merged
+          if [ "$(node -p "require('semver').gt('${VERSION}', '${CURRENT}')")" != "true" ]; then
+            echo "::error::New version ${VERSION} is not greater than the current ${CURRENT}"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
+            echo "::error::Tag v${VERSION} already exists"
+            exit 1
+          fi
+          if [ -n "$(npm view "dedot@${VERSION}" version 2> /dev/null)" ]; then
+            echo "::error::dedot@${VERSION} is already on npm"
+            exit 1
+          fi
+
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Open release PR
