@@ -17,7 +17,8 @@ import path from 'node:path';
 const args = process.argv.slice(2);
 const argValue = (name) => {
   const index = args.indexOf(name);
-  return index === -1 ? undefined : args[index + 1];
+  const value = index === -1 ? undefined : args[index + 1];
+  return value && !value.startsWith('--') ? value : undefined;
 };
 
 const tag = argValue('--tag');
@@ -85,14 +86,14 @@ const checkSameCommit = (name, published, expectedGitHead) => {
       return;
     }
     console.error(`${name}@${version} is already on npm, but ${message}. Bump the version to release.`);
-    process.exit(1);
+    fail('commit-mismatch');
   }
   if (published.gitHead !== expectedGitHead) {
     console.error(
       `${name}@${version} is already on npm, published from ${published.gitHead}, but this build is ${expectedGitHead}.\n` +
         'Re-run the original workflow run (Re-run failed jobs), or bump the version.',
     );
-    process.exit(1);
+    fail('commit-mismatch');
   }
 };
 
@@ -108,14 +109,23 @@ console.log(`Publishing ${packages.length} packages at ${version} with dist-tag 
 const published = [];
 const skipped = [];
 
-// Report progress to the workflow on every exit, including failures partway through
-process.on('exit', () => {
+// Progress for the workflow summary. Written after every package (later values win), so it is
+// accurate even if the job is cancelled or times out partway through.
+const report = (failure = '') => {
   if (!process.env.GITHUB_OUTPUT) return;
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `version=${version}\npublished=${dryRun ? 0 : published.length}\npublished-names=${published.join(' ')}\n`,
+    `version=${version}\npublished=${dryRun ? 0 : published.length}\n` +
+      `published-names=${published.join(' ')}\nfailure=${failure}\n`,
   );
-});
+};
+
+const fail = (reason) => {
+  report(reason);
+  process.exit(1);
+};
+
+report();
 
 for (const pkg of packages) {
   const distDir = path.join(pkg.location, 'dist');
@@ -162,10 +172,11 @@ for (const pkg of packages) {
       }
     }
     console.error(`${pkg.name}: npm publish failed (exit ${result.status ?? result.signal})`);
-    process.exit(1);
+    fail('publish-failed');
   }
 
   published.push(pkg.name);
+  report();
 }
 
 console.log(

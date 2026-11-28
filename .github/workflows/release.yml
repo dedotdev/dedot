@@ -80,7 +80,8 @@ jobs:
           SHA=$(git rev-parse --short=8 HEAD)
           # semver forbids numeric prerelease parts with a leading zero (e.g. next.01234567)
           if [[ "$SHA" =~ ^[0-9]+$ ]]; then SHA="g${SHA}"; fi
-          npx lerna version prepatch \
+          # --exact: snapshot packages pin each other, so a later snapshot can't satisfy the range
+          npx lerna version prepatch --exact \
             --preid "next.${SHA}" \
             --force-publish --no-private \
             --no-git-tag-version --no-push --yes
@@ -168,6 +169,7 @@ jobs:
           OUTCOME: ${{ steps.publish.outcome }}
           PUBLISHED: ${{ steps.publish.outputs.published }}
           PUBLISHED_NAMES: ${{ steps.publish.outputs.published-names }}
+          FAILURE: ${{ steps.publish.outputs.failure }}
           TAG_OUTCOME: ${{ steps.tag.outcome }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
@@ -175,7 +177,12 @@ jobs:
             if [ "$OUTCOME" != "success" ] && [ "${PUBLISHED:-0}" != "0" ]; then
               echo "### ⚠️ dedot ${VERSION} was partially published"
               echo ""
-              echo "Already on npm: ${PUBLISHED_NAMES}. Use **Re-run failed jobs** to finish; don't bump the version."
+              echo "Already on npm: ${PUBLISHED_NAMES}."
+              if [ "$FAILURE" = "commit-mismatch" ]; then
+                echo "Another package of this version was published from a different commit: see the job log."
+              else
+                echo "Fix the cause in the job log (e.g. a package's trusted publisher), then use **Re-run failed jobs** to finish. Don't bump the version."
+              fi
             elif [ "$OUTCOME" != "success" ]; then
               echo "### ❌ dedot ${VERSION} was not published (publish step: ${OUTCOME:-skipped})"
             elif [ "$DRY_RUN" = "true" ]; then

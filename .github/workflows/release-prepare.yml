@@ -21,9 +21,9 @@ on:
         type: string
         required: false
       preid:
-        description: 'Prerelease identifier for pre* bumps (e.g. rc, beta)'
+        description: 'Prerelease identifier (e.g. rc, beta). Required for prepatch/preminor/premajor; for prerelease, leave empty to keep the current one'
         type: string
-        default: rc
+        required: false
 
 concurrency:
   group: release-prepare
@@ -78,11 +78,13 @@ jobs:
 
           PREID_ARGS=()
           if [[ "$BUMP" == pre* ]]; then
-            if [ -z "$PREID" ]; then
-              echo "::error::Set the preid input (e.g. rc) for a ${BUMP} bump"
+            if [ -n "$PREID" ]; then
+              PREID_ARGS=(--preid "$PREID")
+            elif [ "$BUMP" != "prerelease" ] || [[ "$CURRENT" != *-* ]]; then
+              # Only `prerelease` on an existing prerelease can keep its identifier
+              echo "::error::Set the preid input (e.g. rc) for a ${BUMP} bump from ${CURRENT}"
               exit 1
             fi
-            PREID_ARGS=(--preid "$PREID")
           fi
 
           npx lerna version "$TARGET" "${PREID_ARGS[@]}" \
@@ -96,7 +98,9 @@ jobs:
           VERSION=$(node -p "require('./lerna.json').version")
 
           # Catch an unusable version now rather than after the PR is merged
-          if [ "$(node -p "require('semver').gt('${VERSION}', '${CURRENT}')")" != "true" ]; then
+          # semver as resolved by lerna, which depends on it
+          IS_GREATER=$(node -p "require(require.resolve('semver', { paths: [require.resolve('lerna')] })).gt('${VERSION}', '${CURRENT}')")
+          if [ "$IS_GREATER" != "true" ]; then
             echo "::error::New version ${VERSION} is not greater than the current ${CURRENT}"
             exit 1
           fi
@@ -112,12 +116,13 @@ jobs:
           fi
           # npm view: a version string means it exists, E404 means it doesn't, anything else is an error
           NPM_STATUS=0
-          NPM_OUT=$(npm view "dedot@${VERSION}" version 2>&1) || NPM_STATUS=$?
+          NPM_ERR=$(mktemp)
+          NPM_OUT=$(npm view "dedot@${VERSION}" version 2> "$NPM_ERR") || NPM_STATUS=$?
           if [ "$NPM_STATUS" = "0" ] && [ -n "$NPM_OUT" ]; then
             echo "::error::dedot@${VERSION} is already on npm"
             exit 1
-          elif [ "$NPM_STATUS" != "0" ] && ! grep -q E404 <<< "$NPM_OUT"; then
-            echo "::error::Could not check npm for dedot@${VERSION}: ${NPM_OUT}"
+          elif [ "$NPM_STATUS" != "0" ] && ! grep -q E404 "$NPM_ERR"; then
+            echo "::error::Could not check npm for dedot@${VERSION}: $(cat "$NPM_ERR")"
             exit 1
           fi
 

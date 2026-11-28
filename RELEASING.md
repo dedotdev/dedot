@@ -8,7 +8,8 @@ GitHub Actions publishes them to npm with [trusted publishing](https://docs.npmj
 ## Stable or prerelease version
 
 1. **Actions → Prepare release → Run workflow** on `main`. Pick `patch` / `minor` / `major`,
-   a `pre*` bump with a `preid` (e.g. `rc`), or `custom` with an exact version.
+   a `pre*` bump with a `preid` (e.g. `rc`; `prerelease` on an existing prerelease keeps its id
+   when left empty), or `custom` with an exact version.
    It bumps every package, refreshes `yarn.lock` and opens a `chore(release): vX.Y.Z` PR.
 2. Review and merge the PR.
 3. **Actions → Release → Run workflow** on `main`, mode `release`. It builds, runs the unit tests,
