@@ -5,6 +5,9 @@ GitHub Actions publishes them to npm with [trusted publishing](https://docs.npmj
 (OIDC), so nobody needs an npm token and every version gets a
 [provenance attestation](https://docs.npmjs.com/generating-provenance-statements).
 
+With Claude Code, `/release` (the skill in `.claude/skills/release/`) runs the steps below for
+you, stopping to confirm the version, the merge and the publish.
+
 ## Stable or prerelease version
 
 1. **Actions → Prepare release → Run workflow** on `main`. Pick `patch` / `minor` / `major`,
