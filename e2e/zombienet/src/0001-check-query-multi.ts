@@ -95,93 +95,96 @@ async function testOneTimeQueries(client: ISubstrateClient) {
   console.log('One-time queryMulti tests passed!');
 }
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
 async function testSubscriptionQueries(client: ISubstrateClient) {
   console.log('Testing subscription-based queryMulti...');
 
-  // Set up a promise to track subscription updates
-  await new Promise<void>((resolve) => {
-    let updateCount = 0;
+  // Test 1: Subscribe to multiple storage items
+  const firstUpdate = deferred();
+  let updateCount = 0;
 
-    client.queryMulti(
-      [
-        { fn: client.query.system.account, args: [ALICE] },
-        { fn: client.query.system.account, args: [BOB] },
-      ],
-      (results) => {
-        updateCount++;
-        console.log(`Received subscription update #${updateCount}`);
+  const unsubAccounts = await client.queryMulti(
+    [
+      { fn: client.query.system.account, args: [ALICE] },
+      { fn: client.query.system.account, args: [BOB] },
+    ],
+    (results) => {
+      updateCount++;
+      console.log(`Received subscription update #${updateCount}`);
 
-        // Verify the structure of the results
-        assert(results.length === 2, `Should receive 2 results in subscription update`);
-        assert(typeof results[0].data.free === 'bigint', `First result should have free balance`);
-        assert(typeof results[1].data.free === 'bigint', `Second result should have free balance`);
+      // Verify the structure of the results
+      assert(results.length === 2, `Should receive 2 results in subscription update`);
+      assert(typeof results[0].data.free === 'bigint', `First result should have free balance`);
+      assert(typeof results[1].data.free === 'bigint', `Second result should have free balance`);
 
-        // After receiving at least one update, resolve the promise
-        if (updateCount >= 1) {
-          resolve();
-        }
-      },
-    );
+      firstUpdate.resolve();
+    },
+  );
+
+  await firstUpdate.promise;
+  await unsubAccounts();
+
+  // Test 2: Subscribe to block number and wait for it to advance.
+  // The best chain can briefly switch between sibling forks, so the number is not
+  // guaranteed to go up on every single update; we check that it moves forward overall.
+  const advanced = deferred();
+  let firstBlockNumber: number | undefined;
+
+  const unsubBlockNumber = await client.queryMulti([{ fn: client.query.system.number }], ([blockNumber]) => {
+    console.log(`Current block number: ${blockNumber}`);
+
+    if (firstBlockNumber === undefined) {
+      firstBlockNumber = blockNumber;
+    } else if (blockNumber >= firstBlockNumber + 2) {
+      advanced.resolve();
+    }
   });
 
-  // Test 2: Subscribe to block number
-  await new Promise<void>((resolve, reject) => {
-    let counter = 0;
-    let lastBlockNumber: number | undefined;
-
-    client.queryMulti([{ fn: client.query.system.number }], ([blockNumber]) => {
-      if (lastBlockNumber !== undefined && counter >= 3) {
-        if (blockNumber > lastBlockNumber) {
-          return resolve();
-        } else {
-          return reject('Block number should be increasing');
-        }
-      }
-
-      console.log(`Current block number: ${blockNumber}`);
-
-      lastBlockNumber = blockNumber;
-      counter += 1;
-    });
-  });
+  await advanced.promise;
+  await unsubBlockNumber();
 
   // Test 3: Subscribe to empty storage
   const UNKNOWN_ADDRESS = '5GL1n2H9fkCc6K6d87L5MV3WkzWnQz4mbb9HMSNk89CpjrMv';
 
-  await new Promise<void>((resolve) => {
-    client.queryMulti([{ fn: client.query.system.account, args: [UNKNOWN_ADDRESS] }], ([unknownAccount]) => {
+  const unknownChecked = deferred();
+
+  const unsubUnknown = await client.queryMulti(
+    [{ fn: client.query.system.account, args: [UNKNOWN_ADDRESS] }],
+    ([unknownAccount]) => {
       assert(unknownAccount.data.free === 0n, 'Incorrect balance for unknown account');
       assert(unknownAccount.nonce === 0, 'Incorrect nonce for unknown account');
 
-      // Resolve after verifying the empty storage
-      resolve();
-    });
-  });
+      unknownChecked.resolve();
+    },
+  );
 
-  // Test 4: Test unsubscribe functionality
+  await unknownChecked.promise;
+  await unsubUnknown();
+
+  // Test 4: Test unsubscribe functionality.
+  // Updates can arrive before `await client.queryMulti(...)` returns the unsub function,
+  // so unsubscribe from outside the callback once enough updates have been seen.
   console.log('Testing queryMulti unsubscribe functionality...');
-  await new Promise<void>(async (resolve) => {
-    let updateCount = 0;
-    let unsubCalled = false;
+  const twoUpdates = deferred();
+  let blockUpdates = 0;
 
-    // Create a subscription and store the unsubscribe function
-    const unsub = await client.queryMulti([{ fn: client.query.system.number }], (results) => {
-      console.log(`Block number update: ${results[0]}`);
-      updateCount++;
+  const unsub = await client.queryMulti([{ fn: client.query.system.number }], (results) => {
+    console.log(`Block number update: ${results[0]}`);
+    blockUpdates++;
 
-      // If we've seen updates but haven't unsubscribed yet, do it now
-      if (updateCount >= 2 && !unsubCalled) {
-        console.log('Calling unsubscribe function...');
-        unsubCalled = true;
-
-        // Call the unsubscribe function
-        unsub().then(() => {
-          console.log('Unsubscribed successfully');
-          resolve();
-        });
-      }
-    });
+    if (blockUpdates >= 2) twoUpdates.resolve();
   });
+
+  await twoUpdates.promise;
+
+  console.log('Calling unsubscribe function...');
+  await unsub();
+  console.log('Unsubscribed successfully');
 
   console.log('Subscription-based queryMulti tests passed!');
 }

@@ -66,15 +66,27 @@ export class LegacyStorageQuery extends BaseStorageQuery {
     // Initialize all keys with undefined
     keys.forEach((key) => (lastChanges[key] = undefined));
 
+    // The first change set always reaches the callback (it carries the initial values)
+    let initialized = false;
+
     // Subscribe to storage changes
     const client = this.client as unknown as LegacyClient;
     return client.rpc.state_subscribeStorage(keys, (changeSet: StorageChangeSet) => {
+      let changed = false;
+
       // Update the latest changes
       changeSet.changes.forEach(([key, value]) => {
-        if (lastChanges[key] !== value) {
-          lastChanges[key] = value ?? undefined;
+        const newValue = value ?? undefined;
+        if (lastChanges[key] !== newValue) {
+          lastChanges[key] = newValue;
+          changed = true;
         }
       });
+
+      // The node can re-send unchanged values, e.g. when the best block switches
+      // to a sibling fork at the same height. Skip those, like NewStorageQuery does.
+      if (initialized && !changed) return;
+      initialized = true;
 
       // Call the callback with the updated map
       callback({ ...lastChanges });
