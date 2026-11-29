@@ -119,12 +119,26 @@ function guard<A extends any[]>(d: Deferred, fn: (...args: A) => void) {
   };
 }
 
-// Wait for the deferred, then always close the subscription.
-async function settle(d: Deferred, unsub: () => Promise<void>) {
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// Wait for the deferred (failing after `timeoutMs`), then always close the subscription.
+// If the wait already failed, an error from unsub is only logged, so it does not hide the real failure.
+async function settle(d: Deferred, unsub: () => Promise<void>, label: string, timeoutMs = 30_000) {
+  const timer = setTimeout(() => d.reject(new Error(`${label}: timed out after ${timeoutMs}ms`)), timeoutMs);
+  let failed = false;
   try {
     await d.promise;
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
-    await unsub();
+    clearTimeout(timer);
+    try {
+      await unsub();
+    } catch (e) {
+      if (!failed) throw e;
+      console.log(`${label}: unsubscribe also failed`, e);
+    }
   }
 }
 
@@ -153,36 +167,29 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
     }),
   );
 
-  await settle(firstUpdate, unsubAccounts);
+  await settle(firstUpdate, unsubAccounts, 'Account subscription');
 
   // Test 2: Subscribe to block number and wait for it to advance.
   // The best block can switch between sibling forks at the same height, and the
   // legacy client then reports the same number again. So check that the number
   // moves forward overall, not on every single update.
-  const MAX_BLOCK_UPDATES = 10;
   const advanced = deferred();
   let firstBlockNumber: number | undefined;
-  let blockNumberUpdates = 0;
 
   const unsubBlockNumber = await client.queryMulti(
     [{ fn: client.query.system.number }],
     guard(advanced, ([blockNumber]) => {
       console.log(`Current block number: ${blockNumber}`);
-      blockNumberUpdates++;
 
       if (firstBlockNumber === undefined) {
         firstBlockNumber = blockNumber;
       } else if (blockNumber >= firstBlockNumber + 2) {
         advanced.resolve();
-      } else if (blockNumberUpdates >= MAX_BLOCK_UPDATES) {
-        throw new Error(
-          `Block number did not advance from ${firstBlockNumber} after ${blockNumberUpdates} updates (last: ${blockNumber})`,
-        );
       }
     }),
   );
 
-  await settle(advanced, unsubBlockNumber);
+  await settle(advanced, unsubBlockNumber, 'Block number should advance');
 
   // Test 3: Subscribe to empty storage
   const UNKNOWN_ADDRESS = '5GL1n2H9fkCc6K6d87L5MV3WkzWnQz4mbb9HMSNk89CpjrMv';
@@ -199,7 +206,7 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
     }),
   );
 
-  await settle(unknownChecked, unsubUnknown);
+  await settle(unknownChecked, unsubUnknown, 'Empty storage subscription');
 
   // Test 4: Test unsubscribe functionality.
   // Updates can arrive before `await client.queryMulti(...)` returns the unsub function,
@@ -218,11 +225,19 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
     }),
   );
 
-  await twoUpdates.promise;
-
-  console.log('Calling unsubscribe function...');
-  await unsub();
+  console.log('Waiting for 2 updates, then calling unsubscribe function...');
+  await settle(twoUpdates, unsub, 'Unsubscribe');
   console.log('Unsubscribed successfully');
+
+  // No more updates should arrive once unsubscribed. Allow a moment for an update that
+  // was already in flight, then wait more than one block time (~6s) and check again.
+  await sleep(1_000);
+  const updatesAfterUnsub = blockUpdates;
+  await sleep(8_000);
+  assert(
+    blockUpdates === updatesAfterUnsub,
+    `Received ${blockUpdates - updatesAfterUnsub} update(s) after unsubscribing`,
+  );
 
   console.log('Subscription-based queryMulti tests passed!');
 }
