@@ -25,30 +25,32 @@ export const run = async (nodeName: any, networkInfo: any) => {
 };
 
 async function testWithV2Client(wsUri: string) {
-  const client = await DedotClient.new(new WsProvider(wsUri));
-
-  try {
-    // Test one-time queries
-    await testOneTimeQueries(client);
-
-    // Test subscription-based queries
-    await testSubscriptionQueries(client);
-  } finally {
-    await client.disconnect();
-  }
+  await testWithClient(await DedotClient.new(new WsProvider(wsUri)));
 }
 
 async function testWithLegacyClient(wsUri: string) {
-  const client = await DedotClient.legacy(new WsProvider(wsUri));
+  await testWithClient(await DedotClient.legacy(new WsProvider(wsUri)));
+}
 
+async function testWithClient(client: ISubstrateClient) {
+  let failed = false;
   try {
     // Test one-time queries
     await testOneTimeQueries(client);
 
     // Test subscription-based queries
     await testSubscriptionQueries(client);
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
-    await client.disconnect();
+    // Always disconnect, but don't let a disconnect error hide the real failure
+    try {
+      await client.disconnect();
+    } catch (e) {
+      if (!failed) throw e;
+      console.log('Disconnect also failed', e);
+    }
   }
 }
 
@@ -126,6 +128,12 @@ function guard<A extends any[]>(d: Deferred, fn: (...args: A) => void) {
   };
 }
 
+// Calling the returned function more than once runs `fn` only once.
+function once(fn: () => Promise<void>) {
+  let result: Promise<void> | undefined;
+  return () => (result ??= fn());
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // Wait for the deferred (failing after `timeoutMs`), then always close the subscription.
@@ -196,7 +204,8 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
     }),
   );
 
-  await settle(advanced, unsubBlockNumber, 'Block number should advance');
+  // Needs ~2 blocks (6s each); leave room for missed slots on a slow runner
+  await settle(advanced, unsubBlockNumber, 'Block number should advance', 40_000);
 
   // Test 3: Subscribe to empty storage
   const UNKNOWN_ADDRESS = '5GL1n2H9fkCc6K6d87L5MV3WkzWnQz4mbb9HMSNk89CpjrMv';
@@ -215,25 +224,32 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
 
   await settle(unknownChecked, unsubUnknown, 'Empty storage subscription');
 
-  // Test 4: Test unsubscribe functionality.
+  // Test 4: Unsubscribe from inside the callback.
   // Updates can arrive before `await client.queryMulti(...)` returns the unsub function,
-  // so unsubscribe from outside the callback once enough updates have been seen.
+  // so only unsubscribe on an update that comes after it is set.
   console.log('Testing queryMulti unsubscribe functionality...');
-  const twoUpdates = deferred();
+  const unsubscribed = deferred();
   let blockUpdates = 0;
+  let unsub: (() => Promise<void>) | undefined;
+  let unsubCalled = false;
 
-  const unsub = await client.queryMulti(
-    [{ fn: client.query.system.number }],
-    guard(twoUpdates, (results) => {
-      console.log(`Block number update: ${results[0]}`);
-      blockUpdates++;
+  unsub = once(
+    await client.queryMulti(
+      [{ fn: client.query.system.number }],
+      guard(unsubscribed, (results) => {
+        console.log(`Block number update: ${results[0]}`);
+        blockUpdates++;
 
-      if (blockUpdates >= 2) twoUpdates.resolve();
-    }),
+        if (blockUpdates >= 2 && unsub && !unsubCalled) {
+          unsubCalled = true;
+          console.log('Calling unsubscribe function...');
+          unsub().then(unsubscribed.resolve, unsubscribed.reject);
+        }
+      }),
+    ),
   );
 
-  console.log('Waiting for 2 updates, then calling unsubscribe function...');
-  await settle(twoUpdates, unsub, 'Unsubscribe');
+  await settle(unsubscribed, unsub, 'Unsubscribe');
   console.log('Unsubscribed successfully');
 
   // No more updates should arrive once unsubscribed: wait more than one block time (~6s).
