@@ -30,6 +30,11 @@ else
   DIST_TAG=latest
 fi
 
+# The package list comes from this checkout, so it should be the released commit (or close to it)
+LOCAL_VERSION=$(node -p "require('./lerna.json').version")
+if [ "$SNAPSHOT" != "--snapshot" ] && [ "$LOCAL_VERSION" != "$VERSION" ]; then
+  echo "WARNING: this checkout is at $LOCAL_VERSION, not $VERSION; the package list may differ (git pull main first)"
+fi
 PACKAGES=$(npx lerna ls --no-private --loglevel silent)
 [ -n "$PACKAGES" ] || { echo "FAIL: lerna ls listed no packages"; exit 1; }
 

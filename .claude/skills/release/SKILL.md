@@ -109,13 +109,24 @@ public `package.json`, `yarn.lock` - anything else is a red flag), and the test 
 merge. Then:
 
 ```bash
-gh pr merge <number> --squash --admin --subject "chore(release): v<version> (#<number>)"
+gh pr merge <number> --squash --admin --delete-branch --subject "chore(release): v<version> (#<number>)"
 ```
 
 `--admin` bypasses the required review; it works only for maintainers on the bypass list. If it
 is refused, ask the user to approve or merge the PR themselves and continue once it is merged.
 
 ### 3. Dry run
+
+The Release workflow publishes whatever `main` is when it runs, and tags that commit. Check that
+the tip of `main` is the release commit, so nothing merged after it ships unreviewed in this
+version:
+
+```bash
+gh api repos/{owner}/{repo}/commits/main -q '.sha[0:8] + " " + (.commit.message | split("\n")[0])'
+```
+
+If it isn't `chore(release): v<version>`, tell the user which commits came after it and ask
+before going on. Run the same check again right before step 5.
 
 ```bash
 RUN=$(.claude/skills/release/scripts/dispatch.sh release.yml main -f mode=release -f dry-run=true)
@@ -138,7 +149,7 @@ If the user only wanted a dry run, stop here and report.
 
 ### 4. Checkpoint C3 - publish
 
-State plainly: this publishes N packages as `<version>` to `<dist-tag>` on npm, which cannot be
+Re-check the tip of `main` (step 3). State plainly: this publishes N packages as `<version>` to `<dist-tag>` on npm, which cannot be
 undone (only deprecated), then tags `v<version>` and creates the GitHub release. Ask for an
 explicit go.
 
@@ -152,6 +163,9 @@ RUN=$(.claude/skills/release/scripts/dispatch.sh release.yml main -f mode=releas
 If it fails, see "When a run fails" below before doing anything else.
 
 ### 6. Verify
+
+Run these from a checkout of `main` that includes the release commit (`git pull`), since the
+package list comes from the local `lerna ls`.
 
 ```bash
 .claude/skills/release/scripts/verify-release.sh <version>

@@ -30,7 +30,8 @@ check "ESM dedot/utils" node --input-type=module -e \
 check "CJS dedot" node -e "const { DedotClient } = require('dedot'); console.log(typeof DedotClient)"
 check "CJS dedot/shape" node -e "const s = require('dedot/shape'); console.log(typeof s.u32, typeof s.object)"
 check "CJS @dedot/codegen" node -e "console.log(Object.keys(require('@dedot/codegen')).length > 0)"
-check "CLI" sh -c "npx --no-install dedot --help | head -1"
+# Capture first, then trim: piping straight into head would hide a failing exit code
+check "CLI" sh -c 'out=$(npx --no-install dedot --help 2>&1) && printf "%s\n" "$out" | head -1'
 
 # dedot's exports map doesn't expose ./package.json, so read the file directly
 INSTALLED=$(node -p "JSON.parse(require('fs').readFileSync('node_modules/dedot/package.json', 'utf8')).version")
