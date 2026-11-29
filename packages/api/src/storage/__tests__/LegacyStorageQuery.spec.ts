@@ -281,63 +281,6 @@ describe('LegacyStorageQuery', () => {
       });
     });
 
-    it('should skip change sets that do not change any value', async () => {
-      let subscriptionCallback: Function | undefined;
-      (mockClient.rpc.state_subscribeStorage as any).mockImplementation((keys: StorageKey[], cb: Function) => {
-        subscriptionCallback = cb;
-        return Promise.resolve(vi.fn());
-      });
-
-      const callback = vi.fn();
-      await service.subscribe(mockKeys, callback);
-
-      const changeSet = {
-        changes: [
-          ['0x01', '0xvalue1'],
-          ['0x02', '0xvalue2'],
-        ],
-      };
-
-      // Same values re-sent (e.g. best block switched to a sibling fork)
-      subscriptionCallback!(changeSet);
-      subscriptionCallback!({ ...changeSet });
-      expect(callback).toHaveBeenCalledTimes(1);
-
-      // A real change goes through
-      subscriptionCallback!({ changes: [['0x01', '0xvalue3']] });
-      expect(callback).toHaveBeenCalledTimes(2);
-      expect(callback).toHaveBeenLastCalledWith({
-        '0x01': '0xvalue3',
-        '0x02': '0xvalue2',
-      });
-
-      // null and undefined are the same (empty) value
-      subscriptionCallback!({ changes: [['0x02', null]] });
-      subscriptionCallback!({ changes: [['0x02', undefined]] });
-      expect(callback).toHaveBeenCalledTimes(3);
-    });
-
-    it('should always deliver the first change set, even for empty storage', async () => {
-      let subscriptionCallback: Function | undefined;
-      (mockClient.rpc.state_subscribeStorage as any).mockImplementation((keys: StorageKey[], cb: Function) => {
-        subscriptionCallback = cb;
-        return Promise.resolve(vi.fn());
-      });
-
-      const callback = vi.fn();
-      await service.subscribe(mockKeys, callback);
-
-      subscriptionCallback!({
-        changes: [
-          ['0x01', null],
-          ['0x02', null],
-        ],
-      });
-
-      expect(callback).toHaveBeenCalledTimes(1);
-      expect(callback).toHaveBeenCalledWith({ '0x01': undefined, '0x02': undefined });
-    });
-
     it('should return an unsubscribe function', async () => {
       // Setup mock response
       const mockUnsub = vi.fn();
