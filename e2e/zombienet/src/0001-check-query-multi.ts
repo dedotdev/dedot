@@ -27,25 +27,29 @@ export const run = async (nodeName: any, networkInfo: any) => {
 async function testWithV2Client(wsUri: string) {
   const client = await DedotClient.new(new WsProvider(wsUri));
 
-  // Test one-time queries
-  await testOneTimeQueries(client);
+  try {
+    // Test one-time queries
+    await testOneTimeQueries(client);
 
-  // Test subscription-based queries
-  await testSubscriptionQueries(client);
-
-  await client.disconnect();
+    // Test subscription-based queries
+    await testSubscriptionQueries(client);
+  } finally {
+    await client.disconnect();
+  }
 }
 
 async function testWithLegacyClient(wsUri: string) {
   const client = await DedotClient.legacy(new WsProvider(wsUri));
 
-  // Test one-time queries
-  await testOneTimeQueries(client);
+  try {
+    // Test one-time queries
+    await testOneTimeQueries(client);
 
-  // Test subscription-based queries
-  await testSubscriptionQueries(client);
-
-  await client.disconnect();
+    // Test subscription-based queries
+    await testSubscriptionQueries(client);
+  } finally {
+    await client.disconnect();
+  }
 }
 
 async function testOneTimeQueries(client: ISubstrateClient) {
@@ -102,6 +106,9 @@ function deferred() {
     resolve = res;
     reject = rej;
   });
+  // A callback can reject before settle() awaits the promise; don't let that
+  // count as an unhandled rejection (settle still sees the error).
+  promise.catch(() => {});
   return { promise, resolve, reject };
 }
 
@@ -123,7 +130,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 // Wait for the deferred (failing after `timeoutMs`), then always close the subscription.
 // If the wait already failed, an error from unsub is only logged, so it does not hide the real failure.
-async function settle(d: Deferred, unsub: () => Promise<void>, label: string, timeoutMs = 30_000) {
+async function settle(d: Deferred, unsub: () => Promise<void>, label: string, timeoutMs = 20_000) {
   const timer = setTimeout(() => d.reject(new Error(`${label}: timed out after ${timeoutMs}ms`)), timeoutMs);
   let failed = false;
   try {
@@ -229,9 +236,7 @@ async function testSubscriptionQueries(client: ISubstrateClient) {
   await settle(twoUpdates, unsub, 'Unsubscribe');
   console.log('Unsubscribed successfully');
 
-  // No more updates should arrive once unsubscribed. Allow a moment for an update that
-  // was already in flight, then wait more than one block time (~6s) and check again.
-  await sleep(1_000);
+  // No more updates should arrive once unsubscribed: wait more than one block time (~6s).
   const updatesAfterUnsub = blockUpdates;
   await sleep(8_000);
   assert(
