@@ -28,7 +28,7 @@
     "@dedot/types": "^1.4.1",
     "@dedot/utils": "^1.4.1",
     "handlebars": "^4.7.9",
-    "prettier": "^3.8.3"
+    "prettier": "^3.10.1"
   },
   "publishConfig": {
     "access": "public",
