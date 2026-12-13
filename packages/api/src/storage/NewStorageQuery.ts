@@ -70,12 +70,16 @@ export class NewStorageQuery extends BaseStorageQuery {
     // in case we send a lot of requests at the same time
     // or the block time is small enough with elastic scaling
     const pullQueue = new AsyncQueue();
+    // Set on unsubscribe, so a pull that is already waiting on chainHead.storage
+    // does not call the callback after the subscriber has unsubscribed
+    let unsubscribed = false;
 
     // Function to pull storage values and call the callback if there are changes
     const pull = async ({ hash }: PinnedBlock) => {
       // Query storage using ChainHead API
       const storageQueries = keys.map((key) => ({ type: 'value' as const, key }));
       const rawResults = await this.client.chainHead.storage(storageQueries, undefined, hash);
+      if (unsubscribed) return;
 
       let changed = false;
 
@@ -113,6 +117,7 @@ export class NewStorageQuery extends BaseStorageQuery {
     });
 
     return async () => {
+      unsubscribed = true;
       unsub();
       pullQueue.cancel();
     };

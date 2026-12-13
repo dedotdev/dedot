@@ -265,6 +265,38 @@ describe('NewBaseStorageQuery', () => {
       expect(callback).not.toHaveBeenCalled();
     });
 
+    it('should not call the callback for a pull that finishes after unsubscribing', async () => {
+      (mockClient.chainHead.bestBlock as any).mockResolvedValue({ hash: '0xbesthash' });
+
+      let onBestBlock: ((block: any) => void) | undefined;
+      (mockClient.on as any).mockImplementation((_event: string, handler: (block: any) => void) => {
+        onBestBlock = handler;
+        return vi.fn();
+      });
+
+      // Initial pull resolves straight away
+      (mockClient.chainHead.storage as any).mockResolvedValueOnce([{ key: '0x01', value: '0xvalue1' }]);
+
+      const callback = vi.fn();
+      const unsub = await service.subscribe(mockKeys, callback);
+      expect(callback).toHaveBeenCalledTimes(1);
+
+      // A best block arrives; its storage call is still pending when we unsubscribe
+      let resolveStorage: (value: any) => void = () => {};
+      (mockClient.chainHead.storage as any).mockReturnValueOnce(new Promise((resolve) => (resolveStorage = resolve)));
+      onBestBlock!({ hash: '0xnewhash' });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mockClient.chainHead.storage).toHaveBeenCalledTimes(2);
+
+      await unsub();
+
+      // The pending storage call now returns a changed value
+      resolveStorage([{ key: '0x01', value: '0xvalue2' }]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(callback).toHaveBeenCalledTimes(1);
+    });
+
     it('should return an unsubscribe function', async () => {
       // Setup mock response for bestBlock
       const mockBestBlock = { hash: '0xbesthash' };
