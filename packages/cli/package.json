@@ -27,7 +27,7 @@
     "@dedot/codegen": "^1.4.1",
     "@dedot/wasm": "^0.1.0",
     "ora": "^9.0.0",
-    "yargs": "^17.7.2"
+    "yargs": "^18.2.0"
   },
   "devDependencies": {
     "@types/yargs": "^17.0.35"
