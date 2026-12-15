@@ -16,7 +16,14 @@ import {
 import { SubmittableExtrinsic } from '../extrinsic/submittable/SubmittableExtrinsic.js';
 import { newProxyChain } from '../proxychain.js';
 import { BaseStorageQuery, LegacyStorageQuery } from '../storage/index.js';
-import type { ApiOptions, BlockExplorer, IChainSpec, ISubstrateClientAt, SubstrateRuntimeVersion } from '../types.js';
+import type {
+  ApiOptions,
+  BlockExplorer,
+  BlockInfo,
+  IChainSpec,
+  ISubstrateClientAt,
+  SubstrateRuntimeVersion,
+} from '../types.js';
 import { BaseSubstrateClient, ensurePresence } from './BaseSubstrateClient.js';
 import { LegacyBlockExplorer } from './explorer/index.js';
 import { detectHasherFromHeader, detectHasherFromMetadata } from './utils.js';
@@ -65,6 +72,10 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   extends BaseSubstrateClient<ChainApi>
 {
   #runtimeSubscriptionUnsub?: () => void;
+  // A best block announced a runtime upgrade that has not been checked successfully yet
+  #runtimeUpgradePending: boolean = false;
+  // Checks run one at a time, so a slow check at an older block cannot override a newer runtime
+  #checkingRuntimeUpgrade: boolean = false;
   #healthTimer?: ReturnType<typeof setInterval>;
   #hasher?: HashFn;
   protected _blockExplorer?: BlockExplorer;
@@ -155,27 +166,60 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     if (this.#runtimeSubscriptionUnsub) return;
 
     this.#runtimeSubscriptionUnsub = this.block.best(async (block) => {
-      if (!block.runtimeUpgraded) return;
+      // Only the block that enacts a runtime upgrade carries the digest, so a failed check
+      // stays pending and runs again on the next best blocks, which run the new runtime too
+      if (block.runtimeUpgraded) this.#runtimeUpgradePending = true;
+      if (!this.#runtimeUpgradePending || this.#checkingRuntimeUpgrade) return;
 
-      const { hash } = block;
+      this.#runtimeUpgradePending = false;
+      this.#checkingRuntimeUpgrade = true;
 
-      // Fetch the runtime version at this block
-      const runtimeVersion: SubstrateRuntimeVersion = await this.#getRuntimeVersion(hash);
-
-      // Check if the spec version has actually changed
-      if (runtimeVersion.specVersion !== this.runtimeVersion?.specVersion) {
-        this.startRuntimeUpgrade();
-
-        this._runtimeVersion = runtimeVersion;
-
-        const newMetadata = await this.fetchMetadata(hash, this._runtimeVersion);
-        await this.setupMetadata(newMetadata);
-
-        this.emit('runtimeUpgraded', this._runtimeVersion, block);
-
-        this.doneRuntimeUpgrade();
+      try {
+        await this.#checkRuntimeUpgrade(block);
+      } catch (e) {
+        this.#runtimeUpgradePending = true;
+        console.warn(
+          `Failed to check runtime upgrade at block #${block.number}, retrying on the next best block...`,
+          e,
+        );
+      } finally {
+        this.#checkingRuntimeUpgrade = false;
       }
     });
+  }
+
+  async #checkRuntimeUpgrade(block: BlockInfo) {
+    const { hash } = block;
+
+    // Fetch the runtime version at this block
+    const runtimeVersion: SubstrateRuntimeVersion = await this.#getRuntimeVersion(hash);
+
+    // Check if the spec version has actually changed
+    if (runtimeVersion.specVersion === this.runtimeVersion?.specVersion) {
+      // If a previous attempt failed after starting the upgrade and the new runtime got applied
+      // meanwhile (e.g: on reconnection), release the callers of `getRuntimeVersion()` waiting for it
+      this.doneRuntimeUpgrade();
+      return;
+    }
+
+    // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
+    if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
+
+    const prevRuntimeVersion = this._runtimeVersion;
+    this._runtimeVersion = runtimeVersion;
+
+    try {
+      const newMetadata = await this.fetchMetadata(hash, this._runtimeVersion);
+      await this.setupMetadata(newMetadata);
+    } catch (e) {
+      // Roll back so the next attempt detects the change again
+      this._runtimeVersion = prevRuntimeVersion;
+      throw e;
+    }
+
+    this.emit('runtimeUpgraded', this._runtimeVersion, block);
+
+    this.doneRuntimeUpgrade();
   }
 
   async #getRuntimeVersion(at?: BlockHash): Promise<SubstrateRuntimeVersion> {

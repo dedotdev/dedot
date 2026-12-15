@@ -6,7 +6,16 @@ import { WsProvider } from '@dedot/providers';
 import type { AnyShape } from '@dedot/shape';
 import * as $ from '@dedot/shape';
 import { createShape } from '@dedot/shape';
-import { blake2_256, HexString, hexToU8a, keccak_256, stringCamelCase, stringPascalCase, u8aToHex } from '@dedot/utils';
+import {
+  blake2_256,
+  HexString,
+  hexToU8a,
+  keccak_256,
+  stringCamelCase,
+  stringPascalCase,
+  u8aToHex,
+  waitFor,
+} from '@dedot/utils';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { LegacyClient } from '../LegacyClient.js';
 import MockProvider, { MockedRuntimeVersion } from './MockProvider.js';
@@ -939,6 +948,122 @@ describe('LegacyClient', () => {
         });
 
         expect(originalRuntime.specVersion + 1).toEqual(newVersion.specVersion);
+      });
+
+      describe('runtime upgrade check fails', () => {
+        let unhandled: unknown[];
+        const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+        beforeEach(() => {
+          unhandled = [];
+          process.on('unhandledRejection', onUnhandled);
+        });
+
+        afterEach(() => {
+          process.off('unhandledRejection', onUnhandled);
+        });
+
+        const notifyBestBlock = (number: number, runtimeUpgraded: boolean) => {
+          const header = {
+            parentHash: '0x0000000000000000000000000000000000000000000000000000000000000000',
+            number,
+            stateRoot: '0x0000000000000000000000000000000000000000000000000000000000000000',
+            extrinsicsRoot: '0x0000000000000000000000000000000000000000000000000000000000000000',
+            digest: { logs: runtimeUpgraded ? [{ type: 'RuntimeEnvironmentUpdated' }] : [] },
+          };
+
+          provider.notify('new-heads-subscription-id', u8aToHex($Header.tryEncode(header)));
+        };
+
+        it('should retry on the next best blocks if fetching the runtime version fails', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const originalRuntime = api.runtimeVersion;
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: originalRuntime.specVersion + 1,
+          } as RuntimeVersion;
+
+          // The first request lands on a node that has not imported the upgrade block yet
+          const atBlockRequests: HexString[] = [];
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.length) return MockedRuntimeVersion;
+
+              atBlockRequests.push(params[0]);
+              if (atBlockRequests.length === 1) {
+                throw new Error('Api called for an unknown Block: Header was not found in the database');
+              }
+
+              return nextRuntime;
+            },
+          });
+
+          const upgradedAt: number[] = [];
+          api.on('runtimeUpgraded', (_, at) => {
+            upgradedAt.push(at.number);
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(atBlockRequests).toHaveLength(1));
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+          expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+          // The next best block has no runtime upgrade digest, the check runs again there
+          notifyBestBlock(101, false);
+          await vi.waitFor(() => expect(upgradedAt).toEqual([101]));
+          expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
+
+          // Once the upgrade is applied, the following best blocks are not checked anymore
+          notifyBestBlock(102, false);
+          await waitFor(20);
+          expect(atBlockRequests).toHaveLength(2);
+        });
+
+        it('should retry on the next best blocks if fetching the new metadata fails', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const originalRuntime = api.runtimeVersion;
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: originalRuntime.specVersion + 1,
+          } as RuntimeVersion;
+
+          let metadataAvailable = false;
+          let metadataRequests = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => (params?.length ? nextRuntime : MockedRuntimeVersion),
+            state_call: async () => {
+              metadataRequests += 1;
+              if (!metadataAvailable) throw new Error('Metadata is not available');
+
+              return '0x';
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(metadataRequests).toBeGreaterThan(0));
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+          // Rolled back, so the retry detects the change again
+          expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+          // The upgrade is still in progress, getRuntimeVersion() waits for it
+          let newVersion: SubstrateRuntimeVersion | undefined;
+          const pending = api.getRuntimeVersion().then((version) => (newVersion = version));
+          await waitFor(20);
+          expect(newVersion).toBeUndefined();
+
+          metadataAvailable = true;
+          notifyBestBlock(101, false);
+          await pending;
+
+          expect(newVersion?.specVersion).toEqual(nextRuntime.specVersion);
+          expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
+        });
       });
     });
   });
