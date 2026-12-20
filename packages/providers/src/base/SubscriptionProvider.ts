@@ -134,8 +134,10 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
 
   async send<T = any>(method: string, params: any[]): Promise<T> {
     const defer = deferred<T>();
+    let requestId: number | undefined;
     try {
       const request = this.#prepareRequest(method, params);
+      requestId = request.id;
       this._handlers[request.id] = {
         defer,
         request,
@@ -144,6 +146,7 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
 
       await this.doSend(request);
     } catch (e: any) {
+      if (requestId !== undefined) delete this._handlers[requestId];
       defer.reject(e);
     }
 

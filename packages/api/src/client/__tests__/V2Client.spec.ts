@@ -1409,6 +1409,67 @@ describe(
               expect(versionCalls).toBe(1);
               expect(unhandled).toEqual([]);
             });
+
+            it('should not pre-mutate _runtimeVersion during reconnect metadata fetch', async () => {
+              const originalRuntime = api.runtimeVersion;
+              let metadataVersionCalls = 0;
+              let counter = 1;
+
+              // Trigger reconnect with a newer runtime where the first reconnect stalls in fetchMetadata
+              const upgradedSpec = {
+                ...mockedRuntime,
+                specVersion: originalRuntime.specVersion + 1,
+              };
+
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    metadataVersionCalls += 1;
+                    // First reconnect stalls indefinitely; second reconnect succeeds
+                    if (metadataVersionCalls >= 2) {
+                      simulator.notify({
+                        operationId: opId,
+                        event: 'operationCallDone',
+                        output: '0x040f000000',
+                      } as OperationCallDone);
+                    }
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockResolvedValue(upgradedSpec as any);
+
+              // First reconnect stalls in fetchMetadata
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await vi.waitFor(() => expect(metadataVersionCalls).toBe(1));
+
+              // _runtimeVersion must still be originalRuntime while reconnect metadata is in flight
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+              // Second reconnect must still see the specVersion change and fetch metadata
+              const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await ready;
+
+              expect(metadataVersionCalls).toBe(2);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

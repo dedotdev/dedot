@@ -135,9 +135,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
+        const metadata = await this.fetchMetadata(undefined, newRuntimeVersion);
         this._runtimeVersion = newRuntimeVersion;
-
-        const metadata = await this.fetchMetadata();
 
         await this.setupMetadata(metadata);
         this.doneRuntimeUpgrade();
@@ -160,6 +159,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     let done = false;
 
     const unsub = this.block.best(async (block) => {
+      if (done) return;
+
       // Only the block that enacts a runtime upgrade carries the digest, so a failed check
       // stays pending and runs again on the next best blocks, which run the new runtime too
       if (block.runtimeUpgraded) pending = true;
@@ -188,7 +189,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
 
     this.#runtimeSubscriptionUnsub = () => {
       done = true;
-      unsub();
+      // Avoid sending `chain_unsubscribeNewHeads` on an already-disconnected provider during cleanUp()
+      if (this.status === 'connected') unsub();
     };
   }
 

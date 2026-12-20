@@ -1123,8 +1123,12 @@ describe('LegacyClient', () => {
           await waitFor(20);
 
           // Disconnecting while reconnecting skips beforeDisconnect(); cleanUp() must still mark done
+          // and must not send `chain_unsubscribeNewHeads` on an already-disconnected provider
+          const providerSendSpy = vi.spyOn(provider, 'send');
           provider.setStatus('reconnecting');
           await api.disconnect();
+
+          expect(providerSendSpy).not.toHaveBeenCalledWith('chain_unsubscribeNewHeads', expect.anything());
 
           rpcGate.reject(new Error('disconnected'));
           await waitFor(20);
@@ -1206,6 +1210,46 @@ describe('LegacyClient', () => {
 
           const resolved = await pending;
           expect(resolved.specVersion).toEqual(nextRuntime.specVersion);
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should not pre-mutate _runtimeVersion during reconnect metadata fetch', async () => {
+          const originalRuntime = api.runtimeVersion;
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: originalRuntime.specVersion + 1,
+          } as RuntimeVersion;
+
+          const firstMetaGate = deferred<HexString>();
+          let metaCalls = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async () => nextRuntime,
+            state_call: async () => {
+              metaCalls += 1;
+              if (metaCalls === 1) return firstMetaGate.promise;
+              return '0x';
+            },
+          });
+
+          // First reconnect stalls in fetchMetadata
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+          await vi.waitFor(() => expect(metaCalls).toBe(1));
+
+          // _runtimeVersion must still be originalRuntime while metadata is in flight
+          expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+          // A second reconnect while the first fetchMetadata is stalled must still see the specVersion change
+          const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+          await ready;
+
+          expect(metaCalls).toBeGreaterThanOrEqual(2);
+          expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
+
+          firstMetaGate.resolve('0x');
+          await waitFor(20);
           expect(unhandled).toEqual([]);
         });
 
