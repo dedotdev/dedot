@@ -292,6 +292,37 @@ describe('ChainHead', () => {
       await expect(chainHead.header()).rejects.toThrow(MSG_CALL_FOLLOW_FIRST);
       await expect(chainHead.storage([])).rejects.toThrow(MSG_CALL_FOLLOW_FIRST);
     });
+
+    it('does not log queue cancellation errors when unfollowing with queued follow events', async () => {
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        notifyInitializedEvent();
+        await chainHead.follow();
+
+        // Delay chainHead_v1_header so a second follow event stays queued in #followResponseQueue
+        let resolveHeader: (value: any) => void = () => {};
+        provider.setRpcRequest(
+          'chainHead_v1_header',
+          () =>
+            new Promise((resolve) => {
+              resolveHeader = resolve;
+            }),
+        );
+
+        notify(simulator.subscriptionId, simulator.nextNewBlock());
+        notify(simulator.subscriptionId, simulator.nextNewBlock());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        // unfollow() calls #cleanUp() -> #followResponseQueue.clear()
+        await chainHead.unfollow();
+        resolveHeader('0x');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(consoleErrorSpy).not.toHaveBeenCalled();
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
+    });
   });
 
   describe('chainHead operations', () => {

@@ -193,6 +193,50 @@ describe('SubscriptionProvider', () => {
     expect(cb2).toHaveBeenCalledWith(null, { number: 10 }, expect.objectContaining({ subscriptionId: 'reused-id' }));
   });
 
+  it('delivers back-to-back initial notification arriving in the same tick as subscribe response on a reused id', async () => {
+    let subscribeCount = 0;
+    provider.onDoSend = (req) => {
+      if (req.method === 'chain_subscribeNewHeads') {
+        subscribeCount += 1;
+        provider.receiveResponse(req.id as number, 'reused-id');
+        if (subscribeCount === 2) {
+          // Arrives synchronously in the same TCP buffer / tick before await this.send() resumes
+          provider.receiveNotification('chain_newHead', 'reused-id', { number: 42 });
+        }
+      } else if (req.method === 'chain_unsubscribeNewHeads') {
+        provider.receiveResponse(req.id as number, true);
+      }
+    };
+
+    const cb1 = vi.fn();
+    const sub1 = await provider.subscribe(
+      {
+        subname: 'chain_newHead',
+        subscribe: 'chain_subscribeNewHeads',
+        params: [],
+        unsubscribe: 'chain_unsubscribeNewHeads',
+      },
+      cb1,
+    );
+    await sub1.unsubscribe();
+
+    const cb2 = vi.fn();
+    await provider.subscribe(
+      {
+        subname: 'chain_newHead',
+        subscribe: 'chain_subscribeNewHeads',
+        params: [],
+        unsubscribe: 'chain_unsubscribeNewHeads',
+      },
+      cb2,
+    );
+
+    expect(cb1).not.toHaveBeenCalled();
+    expect(cb2).toHaveBeenCalledTimes(1);
+    expect(cb2).toHaveBeenCalledWith(null, { number: 42 }, expect.objectContaining({ subscriptionId: 'reused-id' }));
+    expect(provider.pendingNotifications).toEqual({});
+  });
+
   it('bounds and expires tracked unsubscribed subkeys and clears them on cleanup', async () => {
     vi.useFakeTimers();
 

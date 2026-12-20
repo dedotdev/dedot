@@ -381,6 +381,7 @@ describe('WsProvider', () => {
         hanging = false,
         private answering: () => boolean = () => false,
         errorOnly = false,
+        private responseId?: (request: JsonRpcRequest) => string,
       ) {
         setTimeout(() => {
           if (errorOnly) {
@@ -408,7 +409,8 @@ describe('WsProvider', () => {
 
         setTimeout(() => {
           if (this.readyState !== 1) return;
-          this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: request.id, result: `sub-${request.id}` }) });
+          const result = this.responseId?.(request) ?? `sub-${request.id}`;
+          this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) });
         }, 0);
       }
 
@@ -440,6 +442,7 @@ describe('WsProvider', () => {
       errorOnly = new Set<string>();
       // Whether the endpoints answer requests
       answering = false;
+      responseId?: (request: JsonRpcRequest) => string;
       sockets: FakeSocket[] = [];
 
       protected override createWebSocket(endpoint: string): any {
@@ -449,9 +452,18 @@ describe('WsProvider', () => {
           this.hanging.has(endpoint),
           () => this.answering,
           this.errorOnly.has(endpoint),
+          this.responseId,
         );
         this.sockets.push(socket);
         return socket;
+      }
+
+      get pendingNotifications() {
+        return this._pendingNotifications;
+      }
+
+      get unsubscribedSubkeys() {
+        return this._unsubscribedSubkeys;
       }
 
       get attempted(): string[] {
@@ -804,6 +816,104 @@ describe('WsProvider', () => {
 
         const methods = provider.sockets[1].sent.map((r) => r.method).sort();
         expect(methods).toEqual(['sub_subscribe1', 'sub_subscribe2']);
+
+        await provider.disconnect();
+      });
+
+      it('keeps receiving notifications and allows unsubscribe when new connection reuses the same subscriptionId', async () => {
+        const provider = newProvider({ endpoint: [ALIVE], retryDelayMs: 20 });
+        provider.answering = true;
+        provider.responseId = () => 'same-sub-id';
+        await provider.connect();
+
+        const callback = vi.fn();
+        const sub = await provider.subscribe(
+          {
+            subname: 'chain_newHead',
+            subscribe: 'chain_subscribeNewHeads',
+            params: [],
+            unsubscribe: 'chain_unsubscribeNewHeads',
+          },
+          callback,
+        );
+
+        provider.sockets[0].drop();
+        await wait(100);
+
+        // Deliver a notification on the reconnected socket with the reused subscriptionId
+        provider.sockets[1].onmessage?.({
+          data: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'chain_newHead',
+            params: { subscription: 'same-sub-id', result: { number: 99 } },
+          }),
+        });
+
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledWith(
+          null,
+          { number: 99 },
+          expect.objectContaining({ subscriptionId: 'same-sub-id' }),
+        );
+        expect(provider.pendingNotifications).toEqual({});
+
+        // Unsubscribing the original handle must still send the unsubscribe RPC
+        await sub.unsubscribe();
+        expect(provider.sockets[1].sent.some((r) => r.method === 'chain_unsubscribeNewHeads')).toBe(true);
+
+        await provider.disconnect();
+      });
+
+      it('clears unsubscribed subkeys recorded while disconnected when the new socket opens', async () => {
+        const provider = newProvider({ endpoint: [ALIVE], retryDelayMs: 50 });
+        provider.answering = true;
+        provider.responseId = () => '1';
+        await provider.connect();
+
+        const sub1 = await provider.subscribe(
+          {
+            subname: 'chain_newHead',
+            subscribe: 'chain_subscribeNewHeads',
+            params: [],
+            unsubscribe: 'chain_unsubscribeNewHeads',
+          },
+          vi.fn(),
+        );
+
+        // Drop socket and unsubscribe while disconnected (before the new socket opens)
+        provider.sockets[0].drop();
+        const unsubPromise = sub1.unsubscribe();
+        expect(provider.unsubscribedSubkeys.has('chain_newHead::1')).toBe(true);
+
+        // Wait for reconnect; #onSocketOpen must clear stale unsubscribed subkeys from the dead socket
+        await vi.waitFor(() => expect(provider.sockets.length).toBe(2));
+        await vi.waitFor(() => expect(provider.status).toBe('connected'));
+        await unsubPromise;
+
+        expect(provider.unsubscribedSubkeys.has('chain_newHead::1')).toBe(false);
+
+        // An early notification arriving before subscribe resolves on the new connection is not dropped
+        provider.sockets[1].onmessage?.({
+          data: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'chain_newHead',
+            params: { subscription: '1', result: { number: 7 } },
+          }),
+        });
+
+        const cb2 = vi.fn();
+        await provider.subscribe(
+          {
+            subname: 'chain_newHead',
+            subscribe: 'chain_subscribeNewHeads',
+            params: [],
+            unsubscribe: 'chain_unsubscribeNewHeads',
+          },
+          cb2,
+        );
+
+        expect(cb2).toHaveBeenCalledTimes(1);
+        expect(cb2).toHaveBeenCalledWith(null, { number: 7 }, expect.objectContaining({ subscriptionId: '1' }));
 
         await provider.disconnect();
       });

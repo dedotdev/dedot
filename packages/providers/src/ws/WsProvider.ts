@@ -564,6 +564,10 @@ export class WsProvider extends SubscriptionProvider {
     // immediately drops must keep accumulating attempts.
     this.#armHealthyConnectionTimer();
 
+    // Drop any unsubscribed subkeys recorded from the previous (now closed) connection,
+    // including subscriptions cancelled while disconnected
+    this._unsubscribedSubkeys.clear();
+
     this._setStatus('connected', this.#currentEndpoint);
 
     // Resolve the recovering promise FIRST to allow queued requests to proceed
@@ -587,8 +591,10 @@ export class WsProvider extends SubscriptionProvider {
 
       this.subscribe(input, callback)
         .then((newsub) => {
-          // Remove the old subscription record
-          delete this._subscriptions[subkey];
+          // Remove the old subscription record unless the new connection reused the same subkey
+          if (this._subscriptions[subkey]?.subscription === subscription) {
+            delete this._subscriptions[subkey];
+          }
 
           // This is a bit of a hack, but we need to update the subscription object
           // So that the old/prev-unsubscribe method will work correctly

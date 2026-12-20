@@ -39,6 +39,7 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
   protected _subscriptions: Record<string, SubscriptionState>;
   protected _pendingNotifications: Record<string, JsonRpcResponseNotification[]>;
   protected _unsubscribedSubkeys: LRUCache;
+  protected _subscribeSubnames: Map<string, Set<string>>;
 
   protected constructor() {
     super();
@@ -48,6 +49,7 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     this._subscriptions = {};
     this._pendingNotifications = {};
     this._unsubscribedSubkeys = new LRUCache(UNSUBSCRIBED_SUBKEYS_CAPACITY, UNSUBSCRIBED_SUBKEYS_TTL);
+    this._subscribeSubnames = new Map();
   }
 
   connect(): Promise<this> {
@@ -74,6 +76,7 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     this._subscriptions = {};
     this._pendingNotifications = {};
     this._unsubscribedSubkeys.clear();
+    this._subscribeSubnames.clear();
     this.clearEvents();
   }
 
@@ -99,11 +102,17 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
       return;
     }
 
-    const { defer } = handler;
+    const { defer, request } = handler;
 
     if (error) {
       defer.reject(new JsonRpcError(error));
     } else {
+      const subnames = this._subscribeSubnames.get(request.method);
+      if (subnames && (typeof result === 'string' || typeof result === 'number')) {
+        subnames.forEach((subname) => {
+          this._unsubscribedSubkeys.delete(`${subname}::${result}`);
+        });
+      }
       defer.resolve(result);
     }
 
@@ -164,6 +173,13 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     callback: JsonRpcSubscriptionCallback<T>,
   ): Promise<JsonRpcSubscription> {
     const { subname, subscribe, params, unsubscribe } = input;
+    let subnames = this._subscribeSubnames.get(subscribe);
+    if (!subnames) {
+      subnames = new Set();
+      this._subscribeSubnames.set(subscribe, subnames);
+    }
+    subnames.add(subname);
+
     const subscriptionId = await this.send<string>(subscribe, params);
 
     const subkey = `${subname}::${subscriptionId}`;
