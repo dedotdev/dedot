@@ -29,6 +29,7 @@ import {
   deferred,
   Deferred,
   ensurePresence as _ensurePresence,
+  HashFn,
   HexString,
   JsonRpcV2NotSupportedError,
   LRUCache,
@@ -203,7 +204,20 @@ export abstract class BaseSubstrateClient<
       }
     }
 
-    await this.setMetadata(metadata);
+    // Resolve hasher before final stale check so setMetadata() commits _metadata and _registry synchronously together
+    let hasher: HashFn | undefined;
+    try {
+      hasher = await this.detectHasher(metadata);
+    } catch (e) {
+      if (isStale()) return;
+      throw e;
+    }
+
+    if (isStale()) {
+      return;
+    }
+
+    await this.setMetadata(metadata, hasher);
   }
 
   /**
@@ -239,9 +253,13 @@ export abstract class BaseSubstrateClient<
     }
   }
 
-  protected async setMetadata(metadata: Metadata) {
+  protected async detectHasher(_metadata: Metadata): Promise<HashFn | undefined> {
+    return this.options.hasher;
+  }
+
+  protected async setMetadata(metadata: Metadata, hasher?: HashFn) {
     this._metadata = metadata;
-    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, this.options.hasher);
+    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, hasher || this.options.hasher);
   }
 
   protected getMetadataKey(runtime?: SubstrateRuntimeVersion): MetadataKey {
@@ -430,6 +448,12 @@ export abstract class BaseSubstrateClient<
   }
 
   protected onConnected = async (endpoint?: string) => {
+    // If a previous initial connect never completed, drop its partial state (e.g. _genesisHash,
+    // _chainHead) so this attempt runs full first-time initialization from scratch.
+    if (!this.#initialized && this.#initGeneration > 0) {
+      this.cleanUp();
+    }
+
     const generation = ++this.#initGeneration;
 
     try {

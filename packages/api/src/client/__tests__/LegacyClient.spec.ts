@@ -1357,6 +1357,35 @@ describe('LegacyClient', () => {
           expect(api.metadata.version).toBe('V16');
           expect(unhandled).toEqual([]);
         });
+
+        it('should not repopulate _metadata or _registry when disconnect() runs during async hasher fallback detection', async () => {
+          const initProvider = new MockProvider();
+          const finalizedHeadStarted = deferred<void>();
+          const finalizedHeadGate = deferred<HexString>();
+          initProvider.setRpcRequests({
+            chain_getFinalizedHead: () => {
+              finalizedHeadStarted.resolve();
+              return finalizedHeadGate.promise;
+            },
+          });
+
+          const client = new LegacyClient({ provider: initProvider });
+          const connectPromise = client.connect();
+          await finalizedHeadStarted.promise;
+
+          // Disconnect while detectHasher() is awaiting chain_getFinalizedHead()
+          await client.disconnect();
+
+          // Resolving (or rejecting) the stale hasher lookup must not repopulate _metadata or _registry
+          finalizedHeadGate.resolve('0x0000000000000000000000000000000000000000000000000000000000000000');
+          await waitFor(30);
+
+          expect((client as any)._metadata).toBeUndefined();
+          expect((client as any)._registry).toBeUndefined();
+          expect((client as any)._runtimeVersion).toBeUndefined();
+          expect(unhandled).toEqual([]);
+          expect(connectPromise).toBeInstanceOf(Promise);
+        });
       });
     });
   });

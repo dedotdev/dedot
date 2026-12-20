@@ -203,31 +203,37 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     return this.toSubstrateRuntimeVersion(await this.rpc.state_getRuntimeVersion(at));
   }
 
-  protected override async setMetadata(metadata: Metadata) {
-    this._metadata = metadata;
-
+  protected override async detectHasher(metadata: Metadata): Promise<HashFn | undefined> {
     // Detect hasher if not provided by user
     // Here we assume that hasher method of a chain is less likely to be changed via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (!this.#hasher && !this.options.hasher) {
-      // Try metadata first
-      this.#hasher = detectHasherFromMetadata(metadata);
+    if (this.#hasher || this.options.hasher) return this.#hasher || this.options.hasher;
 
-      // Fallback to block header detection
-      if (!this.#hasher) {
-        try {
-          const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
-          const header: Header = await this.rpc.chain_getHeader(hash);
-          if (header) {
-            this.#hasher = detectHasherFromHeader(header, hash);
-          }
-        } catch {
-          // Ignore errors in fallback detection
+    // Try metadata first
+    let hasher = detectHasherFromMetadata(metadata);
+
+    // Fallback to block header detection
+    if (!hasher) {
+      try {
+        const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
+        const header: Header = await this.rpc.chain_getHeader(hash);
+        if (header) {
+          hasher = detectHasherFromHeader(header, hash);
         }
+      } catch {
+        // Ignore errors in fallback detection
       }
     }
 
-    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, this.#hasher || this.options.hasher);
+    return hasher;
+  }
+
+  protected override async setMetadata(metadata: Metadata, hasher?: HashFn) {
+    if (!this.#hasher && hasher && hasher !== this.options.hasher) {
+      this.#hasher = hasher;
+    }
+
+    await super.setMetadata(metadata, this.#hasher || this.options.hasher);
   }
 
   #subscribeHealth() {

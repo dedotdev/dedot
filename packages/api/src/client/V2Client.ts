@@ -301,19 +301,20 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     await this.applyRuntimeUpgrade(block.runtime, blockInfo);
   };
 
-  protected override async setMetadata(metadata: Metadata) {
-    this._metadata = metadata;
-
+  protected override async detectHasher(): Promise<HashFn | undefined> {
     // Here we assume that hasher method of a chain is less likely to change via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (!this.#hasher && !this.options.hasher) {
-      this.#hasher = await this.chainHead.hasher();
+    if (this.#hasher || this.options.hasher) return this.#hasher || this.options.hasher;
+
+    return await this.chainHead.hasher();
+  }
+
+  protected override async setMetadata(metadata: Metadata, hasher?: HashFn) {
+    if (!this.#hasher && hasher && hasher !== this.options.hasher) {
+      this.#hasher = hasher;
     }
 
-    this._registry = new PortableRegistry<ChainApi['types']>(
-      metadata.latest, // --
-      this.#hasher || this.options.hasher,
-    );
+    await super.setMetadata(metadata, this.#hasher || this.options.hasher);
   }
 
   #subscribeStalingDetection() {

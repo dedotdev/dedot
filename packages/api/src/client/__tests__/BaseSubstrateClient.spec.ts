@@ -658,11 +658,15 @@ describe('BaseSubstrateClient', () => {
       expect(readyCount).toBe(0);
 
       // Verify #initialized is still false: a subsequent init failure runs cleanUp() in resetAfterInitFailure()
-      (client as any)._genesisHash = '0x00';
       const cleanUpSpy = vi.spyOn(client as any, 'cleanUp');
-      vi.spyOn(client as any, 'doInitialize').mockRejectedValueOnce(new Error('init failed'));
+      vi.spyOn(client as any, 'doInitialize').mockImplementationOnce(async () => {
+        cleanUpSpy.mockClear();
+        (client as any)._genesisHash = '0x00';
+        throw new Error('init failed');
+      });
       await (client as any).onConnected('ws://127.0.0.1:1');
       expect(cleanUpSpy).toHaveBeenCalledTimes(1);
+      expect((client as any)._genesisHash).toBeUndefined();
 
       // 2. After initialization, a stalled earlier reconnect resolving after a newer failed reconnect
       // must not emit 'ready' or reset #initFailures

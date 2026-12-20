@@ -1927,6 +1927,80 @@ describe(
               expect(withArchiveSpy).not.toHaveBeenCalled();
               expect(unhandled).toEqual([]);
             });
+
+            it('should still attach runtime upgrades and block event forwarding when an initial connect is superseded after _genesisHash is set', async () => {
+              const initProvider = new MockProvider();
+              const initSimulator = newChainHeadSimulator({ provider: initProvider });
+              initSimulator.notify(initSimulator.initializedEvent);
+              initSimulator.notify(initSimulator.nextNewBlock());
+              initSimulator.notify(initSimulator.nextNewBlock());
+
+              let cacheGetCalls = 0;
+              const firstCacheGetStarted = deferred<void>();
+              const firstCacheGetGate = deferred<string | null>();
+              const cacheStorage = {
+                get: async () => {
+                  cacheGetCalls += 1;
+                  if (cacheGetCalls === 1) {
+                    firstCacheGetStarted.resolve();
+                    return firstCacheGetGate.promise;
+                  }
+                  return rawMetadataV15;
+                },
+                set: async (_k: string, v: string) => v,
+                remove: async () => {},
+                clear: async () => {},
+                length: async () => 1,
+                keys: async () => ['RAW_META/0x00/1'],
+              };
+
+              const client = new V2Client({
+                provider: initProvider,
+                cacheMetadata: true,
+                cacheStorage,
+              });
+              const subscribeSpy = vi.spyOn(client as any, 'subscribeRuntimeUpgrades');
+
+              const connectPromise = client.connect();
+              // Generation 1 has set _genesisHash and is suspended in setupMetadata()
+              await firstCacheGetStarted.promise;
+              expect((client as any)._genesisHash).toBeDefined();
+              await initSimulator.cleanup();
+
+              // Provider drops and reconnects before generation 1 finishes; feed fresh chainHead events when gen 2 follows
+              const secondSimulator = newChainHeadSimulator({ provider: initProvider });
+              const defaultFollow = initProvider.rpcRequests.chainHead_v1_follow;
+              initProvider.setRpcRequests({
+                chainHead_v1_follow: (...args: any[]) => {
+                  const subId = defaultFollow(...args);
+                  secondSimulator.notify(secondSimulator.initializedEvent);
+                  secondSimulator.notify(secondSimulator.nextNewBlock());
+                  secondSimulator.notify(secondSimulator.nextNewBlock());
+                  return subId;
+                },
+              });
+
+              initProvider.setStatus('disconnected');
+              initProvider.setStatus('connected');
+
+              await connectPromise;
+
+              // Release stalled generation 1
+              firstCacheGetGate.resolve(rawMetadataV15);
+              await waitFor(30);
+
+              // Generation 2 must have run full first-time setup (subscribeRuntimeUpgrades + block event forwarding)
+              expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+              const forwardedBestBlocks: number[] = [];
+              client.on('bestBlock', (block) => forwardedBestBlocks.push(block.number));
+              secondSimulator.notify(secondSimulator.nextBestBlock());
+              await vi.waitFor(() => expect(forwardedBestBlocks.length).toBe(1));
+
+              await client.disconnect();
+              await secondSimulator.cleanup();
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 
