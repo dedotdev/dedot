@@ -342,9 +342,9 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     return this.callAt();
   }
 
-  protected override callAt(blockHash?: BlockHash): ChainApi['call'] {
+  protected override callAt(blockHash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
     return newProxyChain({
-      executor: new RuntimeApiExecutorV2(this, this.chainHead, blockHash),
+      executor: new RuntimeApiExecutorV2(this, this.chainHead, blockHash, runtimeVersion),
     }) as ChainApi['call'];
   }
 

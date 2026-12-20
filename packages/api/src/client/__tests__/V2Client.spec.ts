@@ -11,6 +11,7 @@ import {
   MethodResponse,
   OperationBodyDone,
   OperationCallDone,
+  OperationError,
   OperationStorageDone,
   OperationStorageItems,
 } from '@dedot/types/json-rpc';
@@ -1276,27 +1277,28 @@ describe(
               const originalRuntime = api.runtimeVersion;
 
               let metadataAvailable = false;
-              let fetchAttempts = 0;
-              const origFetchMetadata = (api as any).fetchMetadata.bind(api);
-              vi.spyOn(api as any, 'fetchMetadata').mockImplementation(async (...args: any[]) => {
-                fetchAttempts += 1;
-                if (!metadataAvailable) {
-                  throw new Error('Metadata is not available');
-                }
-                return origFetchMetadata(...args);
-              });
-
+              let versionCalls = 0;
               let counter = 1;
               provider.setRpcRequests({
-                chainHead_v1_call: () => {
+                chainHead_v1_call: (params: any[]) => {
                   counter += 1;
                   const opId = `call${counter}`;
-                  if (counter === 2) {
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    versionCalls += 1;
+                    // Return supported versions so Metadata_metadata_at_version & Metadata_metadata are exercised
                     simulator.notify({
                       operationId: opId,
                       event: 'operationCallDone',
-                      output: '0x0c100000000f0000000e000000',
+                      output: '0x040f000000', // [15]
                     } as OperationCallDone);
+                  } else if (!metadataAvailable) {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationError',
+                      error: 'Metadata is not available',
+                    } as OperationError);
                   } else {
                     simulator.notify({
                       operationId: opId,
@@ -1304,6 +1306,7 @@ describe(
                       output: prefixedMetadataV15,
                     } as OperationCallDone);
                   }
+
                   return { result: 'started', operationId: opId } as MethodResponse;
                 },
               });
@@ -1318,12 +1321,13 @@ describe(
               simulator.notify(upgradeBlock);
               simulator.notify(simulator.nextBestBlock());
 
-              await vi.waitFor(() => expect(fetchAttempts).toBe(1));
-              await waitFor(20);
+              await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledTimes(1));
 
               expect(unhandled).toEqual([]);
-              expect(warnSpy).toHaveBeenCalledTimes(1);
-              // Rolled back so the next best block still sees the specVersion change
+              expect(versionCalls).toBe(1);
+              // V2Client must not fall back to legacy state_getMetadata
+              expect(providerSend).not.toHaveBeenCalledWith('state_getMetadata', expect.anything());
+              // Runtime version stayed on the old version while metadata failed
               expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
 
               // Upgrade is still pending, getRuntimeVersion() waits for it
@@ -1339,6 +1343,7 @@ describe(
               simulator.notify(simulator.nextBestBlock());
 
               await pending;
+              expect(versionCalls).toBe(2);
               expect(resolvedVersion?.specVersion).toEqual(originalRuntime.specVersion + 1);
               expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
               expect(upgradedAt).toHaveLength(1);
@@ -1346,30 +1351,62 @@ describe(
 
             it('should serialize concurrent bestBlock events while a runtime upgrade is in progress', async () => {
               const originalRuntime = api.runtimeVersion;
-              const gate = deferred<any>();
-              let fetchAttempts = 0;
+              let versionCalls = 0;
+              let pendingVersionsOpId: string | undefined;
+              let counter = 1;
 
-              vi.spyOn(api as any, 'fetchMetadata').mockImplementation(async () => {
-                fetchAttempts += 1;
-                return gate.promise;
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    versionCalls += 1;
+                    pendingVersionsOpId = opId;
+                    // Hold the first Metadata_metadata_versions call open until manually released
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              const upgraded = new Promise<SubstrateRuntimeVersion>((resolve) => {
+                api.once('runtimeUpgraded', (version) => resolve(version));
               });
 
               simulator.notify(simulator.nextBestBlock());
               simulator.notify(simulator.nextNewBlock({ withRuntime: true }));
               simulator.notify(simulator.nextBestBlock());
 
-              await vi.waitFor(() => expect(fetchAttempts).toBe(1));
+              await vi.waitFor(() => expect(versionCalls).toBe(1));
+              // _runtimeVersion must not be pre-mutated before metadata is fetched
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
 
-              // Another bestBlock arrives while the first metadata fetch is still in flight
+              // Another bestBlock with the upgraded runtime arrives while the first check is in flight
               simulator.notify(simulator.nextNewBlock());
               simulator.notify(simulator.nextBestBlock());
               await waitFor(20);
 
-              expect(fetchAttempts).toBe(1);
+              expect(versionCalls).toBe(1);
 
-              gate.resolve(api.metadata);
-              await vi.waitFor(() => expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1));
-              expect(fetchAttempts).toBe(1);
+              // Release the held Metadata_metadata_versions call
+              simulator.notify({
+                operationId: pendingVersionsOpId!,
+                event: 'operationCallDone',
+                output: '0x040f000000', // [15]
+              } as OperationCallDone);
+
+              const upgradedVersion = await upgraded;
+              expect(upgradedVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(versionCalls).toBe(1);
               expect(unhandled).toEqual([]);
             });
           });

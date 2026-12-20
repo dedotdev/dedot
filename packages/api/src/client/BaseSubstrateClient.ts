@@ -273,13 +273,13 @@ export abstract class BaseSubstrateClient<
     const supportedV2 = runtime ? runtime.apis[MetadataApiHash] === 2 : true;
 
     if (supportedV2) {
-      const versions: number[] = ((await this.callAt(hash).metadata.metadataVersions()) as number[]) // --
+      const versions: number[] = ((await this.callAt(hash, runtime).metadata.metadataVersions()) as number[]) // --
         .filter((v) => SUPPORTED_METADATA_VERSIONS.includes(v))
         .sort((a, b) => b - a); // sort desc, bigger first
 
       for (const version of versions) {
         try {
-          const rawMetadata = await this.callAt(hash).metadata.metadataAtVersion(version);
+          const rawMetadata = await this.callAt(hash, runtime).metadata.metadataAtVersion(version);
           if (!rawMetadata) continue;
 
           return $Metadata.tryDecode(rawMetadata);
@@ -288,8 +288,10 @@ export abstract class BaseSubstrateClient<
     }
 
     try {
-      return $Metadata.tryDecode(await this.callAt(hash).metadata.metadata());
-    } catch {
+      return $Metadata.tryDecode(await this.callAt(hash, runtime).metadata.metadata());
+    } catch (e) {
+      if (this.rpcVersion === 'v2') throw e;
+
       return hash ? await this.rpc.state_getMetadata(hash) : await this.rpc.state_getMetadata();
     }
   }
@@ -555,10 +557,11 @@ export abstract class BaseSubstrateClient<
     block: BlockInfo,
     hash?: BlockHash,
   ): Promise<void> {
-    if (!this._runtimeVersion) return;
+    const prevRuntimeVersion = this._runtimeVersion;
+    if (!prevRuntimeVersion) return;
 
     // Check if the spec version has actually changed
-    if (runtimeVersion.specVersion === this._runtimeVersion.specVersion) {
+    if (runtimeVersion.specVersion === prevRuntimeVersion.specVersion) {
       // If a previous attempt failed after starting the upgrade and the new runtime got applied
       // meanwhile (e.g: on reconnection), release callers of `getRuntimeVersion()` waiting for it
       this.doneRuntimeUpgrade();
@@ -568,13 +571,16 @@ export abstract class BaseSubstrateClient<
     // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
     if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
 
-    const prevRuntimeVersion = this._runtimeVersion;
+    // Fetch metadata before mutating `_runtimeVersion` so concurrent reconnects (`onConnected`)
+    // and sync readers never observe uncommitted `runtimeVersion` paired with old metadata.
+    const newMetadata = await this.fetchMetadata(hash, runtimeVersion);
+
+    // Bail if disconnected or superseded (e.g: reconnection already updated `_runtimeVersion`)
+    if (this._runtimeVersion !== prevRuntimeVersion) return;
+
     this._runtimeVersion = runtimeVersion;
 
     try {
-      const newMetadata = await this.fetchMetadata(hash, this._runtimeVersion);
-      if (this._runtimeVersion !== runtimeVersion) return;
-
       await this.setupMetadata(newMetadata);
     } catch (e) {
       // Roll back so the next attempt detects the change again (only if nothing else updated/cleared it)
@@ -673,7 +679,7 @@ export abstract class BaseSubstrateClient<
   }
 
   // For internal use with caution
-  protected callAt(hash?: BlockHash): ChainApi['call'] {
+  protected callAt(hash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
     throw new Error('Unimplemented!');
   }
 

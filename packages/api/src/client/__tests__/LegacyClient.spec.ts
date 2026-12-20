@@ -1108,6 +1108,46 @@ describe('LegacyClient', () => {
           expect(atBlockRequests).toEqual([]);
         });
 
+        it('should clean up pending check even when disconnected while reconnecting', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const rpcGate = deferred<RuntimeVersion>();
+
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              return rpcGate.promise;
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await waitFor(20);
+
+          // Disconnecting while reconnecting skips beforeDisconnect(); cleanUp() must still mark done
+          provider.setStatus('reconnecting');
+          await api.disconnect();
+
+          rpcGate.reject(new Error('disconnected'));
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).not.toHaveBeenCalled();
+
+          // Reconnecting the same instance must not trigger a spurious upgrade check
+          const atBlockRequests: HexString[] = [];
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              atBlockRequests.push(params[0]);
+              return MockedRuntimeVersion;
+            },
+          });
+
+          await api.connect();
+          notifyBestBlock(101, false);
+          await waitFor(20);
+          expect(atBlockRequests).toEqual([]);
+        });
+
         it('should reject pending getRuntimeVersion() on disconnect instead of hanging', async () => {
           vi.spyOn(console, 'warn').mockImplementation(() => {});
           const nextRuntime = {

@@ -101,7 +101,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   }
 
   protected override async beforeDisconnect() {
-    await this.#unsubscribeUpdates();
+    this.#unsubscribeUpdates();
   }
 
   /**
@@ -147,8 +147,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
 
   protected override cleanUp() {
     super.cleanUp();
-    this.#healthTimer = undefined;
-    this.#runtimeSubscriptionUnsub = undefined;
+    this.#unsubscribeUpdates();
     this._blockExplorer = undefined;
   }
 
@@ -241,7 +240,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     this.#healthTimer = undefined;
   }
 
-  async #unsubscribeRuntimeUpdates() {
+  #unsubscribeRuntimeUpdates() {
     if (!this.#runtimeSubscriptionUnsub) {
       return;
     }
@@ -271,8 +270,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     this.#subscribeStalingDetection();
   }
 
-  async #unsubscribeUpdates() {
-    await this.#unsubscribeRuntimeUpdates();
+  #unsubscribeUpdates() {
+    this.#unsubscribeRuntimeUpdates();
     this.#unsubscribeHealth();
   }
 
@@ -332,8 +331,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   }
 
   // For internal use with caution
-  protected override callAt(hash?: BlockHash): ChainApi['call'] {
-    return newProxyChain({ executor: new RuntimeApiExecutor(this, hash) }) as ChainApi['call'];
+  protected override callAt(hash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
+    return newProxyChain({ executor: new RuntimeApiExecutor(this, hash, runtimeVersion) }) as ChainApi['call'];
   }
 
   get view(): ChainApi['view'] {

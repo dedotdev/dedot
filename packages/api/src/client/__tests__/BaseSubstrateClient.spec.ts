@@ -507,5 +507,37 @@ describe('BaseSubstrateClient', () => {
       const version = await versionPromise;
       expect(version.specVersion).toBe(3);
     });
+
+    it('does not pre-mutate _runtimeVersion during fetchMetadata so concurrent onConnected rollback stays consistent', async () => {
+      const provider = new MockWsProvider();
+      const client = new MockBaseSubstrateClient(provider);
+      await client.connect();
+
+      const v1 = { specVersion: 1, apis: {} } as any;
+      const v2 = { specVersion: 2, apis: {} } as any;
+      (client as any)._runtimeVersion = v1;
+
+      const metaGate = deferred<any>();
+      vi.spyOn(client as any, 'fetchMetadata').mockImplementation(() => metaGate.promise);
+      vi.spyOn(client as any, 'setupMetadata').mockResolvedValue(undefined);
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const block = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
+      const upgradePromise = client.exposedApplyRuntimeUpgrade(v2, block).catch(() => {});
+
+      // While fetchMetadata is in flight, _runtimeVersion must still be v1
+      expect(client.runtimeVersion.specVersion).toBe(1);
+
+      // Simulate a concurrent reconnect failing initialization while upgrade fetchMetadata is in flight
+      vi.spyOn(client as any, 'doInitialize').mockRejectedValueOnce(new Error('reconnect init failed'));
+      const onConnectedPromise = (client as any).onConnected('ws://127.0.0.1:2');
+
+      metaGate.reject(new Error('metadata fetch failed'));
+      await upgradePromise;
+      await onConnectedPromise;
+
+      // Rollback from the failed reconnect must keep v1, never corrupting _runtimeVersion to uncommitted v2
+      expect(client.runtimeVersion.specVersion).toBe(1);
+    });
   });
 });

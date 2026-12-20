@@ -1,4 +1,4 @@
-import { RuntimeApiMethodDefLatest, TypeRegistry } from '@dedot/codecs';
+import { BlockHash, RuntimeApiMethodDefLatest, TypeRegistry } from '@dedot/codecs';
 import { Metadata, toRuntimeApiMethods, toRuntimeApiSpecs } from '@dedot/runtime-specs';
 import * as $ from '@dedot/shape';
 import type { AnyShape } from '@dedot/shape';
@@ -19,6 +19,7 @@ import {
   u8aToHex,
   UnknownApiError,
 } from '@dedot/utils';
+import type { ISubstrateClient, ISubstrateClientAt, SubstrateRuntimeVersion } from '../types.js';
 import { Executor, StateCallParams } from './Executor.js';
 import { buildCompatibilityError, padArgsForOptionalParams } from './validation-helpers.js';
 
@@ -34,6 +35,17 @@ export const FallbackRuntimeApiSpecs = { Metadata };
  * via `ApiOptions.runtimeApis` option.
  */
 export class RuntimeApiExecutor extends Executor {
+  readonly #runtimeVersion?: SubstrateRuntimeVersion;
+
+  constructor(
+    client: ISubstrateClientAt<any> | ISubstrateClient<any, any>,
+    atBlockHash?: BlockHash,
+    runtimeVersion?: SubstrateRuntimeVersion,
+  ) {
+    super(client, atBlockHash);
+    this.#runtimeVersion = runtimeVersion;
+  }
+
   doExecute(runtimeApi: string, method: string): GenericRuntimeApiMethod {
     const runtimeApiName = stringPascalCase(runtimeApi);
     const methodName = stringSnakeCase(method);
@@ -174,6 +186,10 @@ export class RuntimeApiExecutor extends Executor {
 
   #findTargetRuntimeApiVersion(runtimeApi: string): number | undefined {
     const runtimeApiHash = calcRuntimeApiHash(runtimeApi);
+    if (this.#runtimeVersion) {
+      return this.#runtimeVersion.apis[runtimeApiHash] || FallbackRuntimeApis[runtimeApiHash];
+    }
+
     try {
       return this.client.runtimeVersion.apis[runtimeApiHash] || FallbackRuntimeApis[runtimeApiHash];
     } catch {
