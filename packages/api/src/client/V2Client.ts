@@ -121,7 +121,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     return this._txBroadcaster;
   }
 
-  async #refreshSupportedMethods() {
+  async #refreshSupportedMethods(generation: number) {
     let rpcMethods: string[];
     try {
       rpcMethods = (await this.rpc.rpc_methods()).methods;
@@ -130,15 +130,23 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
       return;
     }
 
+    if (generation !== this.initGeneration) return;
+
     const archive = new Archive(this, { rpcMethods });
-    this._archive = (await archive.supported()) ? archive : undefined;
+    const archiveSupported = await archive.supported();
+    if (generation !== this.initGeneration) return;
+
+    this._archive = archiveSupported ? archive : undefined;
     if (this._archive) {
       this.chainHead.withArchive(this._archive);
     } else {
       this.chainHead.clearArchive();
     }
 
-    this._txBroadcaster = (await this.#initializeTxBroadcaster(rpcMethods)) ?? this._txBroadcaster;
+    const txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
+    if (generation !== this.initGeneration) return;
+
+    this._txBroadcaster = txBroadcaster ?? this._txBroadcaster;
   }
 
   async #initializeTxBroadcaster(rpcMethods: string[]): Promise<TxBroadcaster | undefined> {
@@ -189,7 +197,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     } else {
       // Reconnected, possibly to a different node: what it supports can differ (e.g: an
       // endpoint without archive_*), so look again instead of relying on the previous node
-      await this.#refreshSupportedMethods();
+      await this.#refreshSupportedMethods(generation);
       if (generation !== this.initGeneration) return;
     }
 

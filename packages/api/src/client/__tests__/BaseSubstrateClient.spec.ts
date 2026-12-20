@@ -706,5 +706,61 @@ describe('BaseSubstrateClient', () => {
       await (initializedClient as any).onConnected('ws://127.0.0.1:2');
       expect(initErrors).toBe(1);
     });
+
+    it('does not roll back a committed in-band upgrade on reconnect failure or throw on stale fetchMetadata rejection', async () => {
+      const provider = new MockWsProvider();
+      vi.spyOn(provider, 'disconnect').mockResolvedValue(undefined);
+      const client = new MockBaseSubstrateClient(provider);
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await client.connect();
+
+      const v1 = { specVersion: 1, apis: {} } as any;
+      const v2 = { specVersion: 2, apis: {} } as any;
+      const v2Meta = $Metadata.tryDecode(unwrapOpaqueMetadata(staticSubstrateV15));
+      (client as any)._genesisHash = '0x00';
+      (client as any)._runtimeVersion = v1;
+
+      // 1. A failed reconnect doInitialize() must not revert _runtimeVersion after an in-band upgrade committed v2
+      const initStarted = deferred<void>();
+      const initGate = deferred<void>();
+      vi.spyOn(client as any, 'doInitialize').mockImplementationOnce(async () => {
+        initStarted.resolve();
+        await initGate.promise;
+        throw new Error('reconnect rpc failed');
+      });
+
+      const reconnectPromise = (client as any).onConnected('ws://127.0.0.1:2');
+      await initStarted.promise;
+
+      // In-band upgrade commits v2 + metadata while reconnect is in flight
+      (client as any)._metadata = v2Meta;
+      (client as any)._runtimeVersion = v2;
+
+      initGate.resolve();
+      await reconnectPromise;
+
+      expect(client.runtimeVersion.specVersion).toBe(2);
+      expect((client as any)._metadata).toBe(v2Meta);
+
+      // 2. A stale fetchMetadata() rejection inside setupMetadata() after an in-band upgrade commits
+      // must return cleanly instead of throwing
+      const v3 = { specVersion: 3, apis: {} } as any;
+      const fetchStarted = deferred<void>();
+      const fetchGate = deferred<any>();
+      vi.spyOn(client as any, 'fetchMetadata').mockImplementationOnce(() => {
+        fetchStarted.resolve();
+        return fetchGate.promise;
+      });
+
+      const setupPromise = (client as any).setupMetadata(undefined, v3, (client as any).initGeneration);
+      await fetchStarted.promise;
+
+      // In-band upgrade commits v3 while setupMetadata's fetchMetadata is still in flight
+      (client as any)._runtimeVersion = v3;
+      fetchGate.reject(new Error('stale metadata rpc failed'));
+
+      await expect(setupPromise).resolves.toBeUndefined();
+      expect(client.runtimeVersion.specVersion).toBe(3);
+    });
   });
 });

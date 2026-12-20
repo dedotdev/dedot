@@ -1784,6 +1784,149 @@ describe(
               expect(api.metadata.version).toBe('V16');
               expect(unhandled).toEqual([]);
             });
+
+            it('should still emit ready without error when reconnect fetchMetadata rejects after in-band upgrade commits first', async () => {
+              api.chainHead.clearCache();
+              const originalRuntime = api.runtimeVersion;
+              const v2Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 1 };
+
+              let counter = 1;
+              let reconnectVersionOpId: string | undefined;
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    if (!reconnectVersionOpId) {
+                      // Stall reconnect's fetchMetadata first
+                      reconnectVersionOpId = opId;
+                    } else {
+                      // In-band upgrade succeeds with V16
+                      simulator.notify({
+                        operationId: opId,
+                        event: 'operationCallDone',
+                        output: '0x0410000000',
+                      } as OperationCallDone);
+                    }
+                  } else if (fnName === 'Metadata_metadata_at_version') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV16,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockResolvedValue(v2Runtime as any);
+
+              const errors: unknown[] = [];
+              api.on('error', (e) => errors.push(e));
+              let readyCount = 0;
+              const ready = new Promise<void>((resolve) => {
+                api.on('ready', () => {
+                  readyCount += 1;
+                  resolve();
+                });
+              });
+              const upgraded = new Promise<void>((resolve) => api.once('runtimeUpgraded', () => resolve()));
+
+              // Reconnect enters setupMetadata() -> fetchMetadata() and stalls
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await vi.waitFor(() => expect(reconnectVersionOpId).toBeDefined());
+
+              // In-band bestBlock commits v2 (V16) on this same connection
+              simulator.notify(simulator.nextBestBlock());
+              const upgradedBlock = simulator.nextNewBlock({ withRuntime: true });
+              simulator.notify(upgradedBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await upgraded;
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+
+              // Now reconnect's stale fetchMetadata fails
+              simulator.notify({
+                operationId: reconnectVersionOpId!,
+                event: 'operationError',
+                error: 'stale metadata call failed',
+              } as OperationError);
+
+              await ready;
+              expect(readyCount).toBe(1);
+              expect(errors).toEqual([]);
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(unhandled).toEqual([]);
+            });
+
+            it('should not let a superseded reconnect #refreshSupportedMethods overwrite _archive or chainHead archive fallback', async () => {
+              const firstRpcMethodsStarted = deferred<void>();
+              const firstRpcMethodsGate = deferred<{ methods: string[] }>();
+              let rpcMethodsCalls = 0;
+
+              provider.setRpcRequests({
+                rpc_methods: () => {
+                  rpcMethodsCalls += 1;
+                  if (rpcMethodsCalls === 1) {
+                    firstRpcMethodsStarted.resolve();
+                    return firstRpcMethodsGate.promise;
+                  }
+                  // Winning reconnect #2 connects to a node WITHOUT archive_* support
+                  return Promise.resolve({
+                    methods: [
+                      'chainHead_v1_follow',
+                      'chainHead_v1_unfollow',
+                      'chainHead_v1_header',
+                      'chainHead_v1_body',
+                      'chainHead_v1_storage',
+                      'chainHead_v1_call',
+                      'chainHead_v1_unpin',
+                      'chainHead_v1_continue',
+                      'chainHead_v1_stopOperation',
+                      'transaction_v1_broadcast',
+                      'transaction_v1_stop',
+                    ],
+                  });
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              const withArchiveSpy = vi.spyOn(api.chainHead, 'withArchive');
+              const clearArchiveSpy = vi.spyOn(api.chainHead, 'clearArchive');
+
+              // Reconnect #1 stalls in #refreshSupportedMethods() -> rpc_methods()
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await firstRpcMethodsStarted.promise;
+
+              // Reconnect #2 supersedes it and completes without archive support
+              const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await ready;
+
+              expect((api as any)._archive).toBeUndefined();
+              expect(clearArchiveSpy).toHaveBeenCalledTimes(1);
+              withArchiveSpy.mockClear();
+
+              // Now stale reconnect #1's rpc_methods resolves advertising archive_v1_*
+              firstRpcMethodsGate.resolve({
+                methods: ['archive_v1_header', 'archive_v1_body', 'archive_v1_storage', 'archive_v1_call'],
+              });
+              await waitFor(30);
+
+              // Stale reconnect #1 must NOT repopulate _archive or call chainHead.withArchive()
+              expect((api as any)._archive).toBeUndefined();
+              expect(withArchiveSpy).not.toHaveBeenCalled();
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

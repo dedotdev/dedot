@@ -175,7 +175,12 @@ export abstract class BaseSubstrateClient<
     if (!metadata) {
       if (isStale()) return;
 
-      metadata = await this.fetchMetadata(undefined, runtimeVersion);
+      try {
+        metadata = await this.fetchMetadata(undefined, runtimeVersion);
+      } catch (e) {
+        if (isStale()) return;
+        throw e;
+      }
 
       if (this._options.cacheMetadata) shouldUpdateCache = true;
     }
@@ -426,8 +431,6 @@ export abstract class BaseSubstrateClient<
 
   protected onConnected = async (endpoint?: string) => {
     const generation = ++this.#initGeneration;
-    // Remember what we knew before this attempt, so a failed re-initialization can be rolled back
-    const prevRuntimeVersion = this._runtimeVersion;
 
     try {
       await this.initialize();
@@ -446,7 +449,7 @@ export abstract class BaseSubstrateClient<
       // instead of giving up on the current one
       if (this.shouldSwitchEndpointOnInitError(e)) {
         this.#initFailures += 1;
-        this.resetAfterInitFailure(prevRuntimeVersion);
+        this.resetAfterInitFailure();
 
         if (await this.switchEndpointOnInitError(e, endpoint)) return;
       }
@@ -469,13 +472,8 @@ export abstract class BaseSubstrateClient<
    * endpoint) does not mistake a half-initialized client for an initialized one and skip
    * setting up metadata & subscriptions.
    */
-  protected resetAfterInitFailure(prevRuntimeVersion?: SubstrateRuntimeVersion) {
-    if (this.#initialized) {
-      // Re-initialization after a reconnect: the client was fully set up before, only the
-      // runtime version may have moved ahead of the metadata - roll it back so the next
-      // attempt detects the change again
-      this._runtimeVersion = prevRuntimeVersion;
-    } else {
+  protected resetAfterInitFailure() {
+    if (!this.#initialized) {
       // Never been ready: start over from scratch
       this.cleanUp();
     }
