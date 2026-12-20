@@ -738,6 +738,7 @@ export class WsProvider extends SubscriptionProvider {
 
     // Keep _handlers intact for retry on reconnect, they will be processed in #onSocketOpen
     this._pendingNotifications = {};
+    this._unsubscribedSubkeys.clear();
 
     this._setStatus('disconnected');
 

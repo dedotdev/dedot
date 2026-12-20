@@ -1,6 +1,6 @@
 import { BlockHash, StorageData, StorageKey } from '@dedot/codecs';
 import type { Callback, Unsub } from '@dedot/types';
-import { AsyncQueue, noop } from '@dedot/utils';
+import { AsyncQueue, AsyncQueueCancelledError } from '@dedot/utils';
 import { V2Client } from '../client/V2Client.js';
 import { PinnedBlock } from '../json-rpc/group/ChainHead/ChainHead.js';
 import { BaseStorageQuery } from './BaseStorageQuery.js';
@@ -76,6 +76,8 @@ export class NewStorageQuery extends BaseStorageQuery {
 
     // Function to pull storage values and call the callback if there are changes
     const pull = async ({ hash }: PinnedBlock) => {
+      if (unsubscribed) return;
+
       // Query storage using ChainHead API
       const storageQueries = keys.map((key) => ({ type: 'value' as const, key }));
       const rawResults = await this.client.chainHead.storage(storageQueries, undefined, hash);
@@ -113,7 +115,13 @@ export class NewStorageQuery extends BaseStorageQuery {
       if (pullQueue.size >= 3) pullQueue.clear();
 
       // TODO timing out for a pull to prevent it took too long to fetch
-      pullQueue.enqueue(() => pull(block)).catch(noop);
+      pullQueue
+        .enqueue(() => pull(block))
+        .catch((error) => {
+          if (error instanceof AsyncQueueCancelledError) return;
+
+          console.error('Error pulling storage update:', error);
+        });
     });
 
     return async () => {
