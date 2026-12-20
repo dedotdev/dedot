@@ -23,6 +23,7 @@ import {
   stringCamelCase,
   stringPascalCase,
   u8aToHex,
+  waitFor,
 } from '@dedot/utils';
 import { MockInstance } from '@vitest/spy';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
@@ -1255,6 +1256,122 @@ describe(
               'Metadata_metadata_at_version',
               '0x10000000',
             ]);
+          });
+
+          describe('runtime upgrade check fails', () => {
+            let unhandled: unknown[];
+            const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+            beforeEach(() => {
+              unhandled = [];
+              process.on('unhandledRejection', onUnhandled);
+            });
+
+            afterEach(() => {
+              process.off('unhandledRejection', onUnhandled);
+            });
+
+            it('should retry on the next best block if fetching the new metadata fails', async () => {
+              const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+              const originalRuntime = api.runtimeVersion;
+
+              let metadataAvailable = false;
+              let fetchAttempts = 0;
+              const origFetchMetadata = (api as any).fetchMetadata.bind(api);
+              vi.spyOn(api as any, 'fetchMetadata').mockImplementation(async (...args: any[]) => {
+                fetchAttempts += 1;
+                if (!metadataAvailable) {
+                  throw new Error('Metadata is not available');
+                }
+                return origFetchMetadata(...args);
+              });
+
+              let counter = 1;
+              provider.setRpcRequests({
+                chainHead_v1_call: () => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  if (counter === 2) {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: '0x0c100000000f0000000e000000',
+                    } as OperationCallDone);
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              const upgradedAt: number[] = [];
+              api.on('runtimeUpgraded', (_, at) => {
+                upgradedAt.push(at.number);
+              });
+
+              simulator.notify(simulator.nextBestBlock());
+              const upgradeBlock = simulator.nextNewBlock({ withRuntime: true });
+              simulator.notify(upgradeBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await vi.waitFor(() => expect(fetchAttempts).toBe(1));
+              await waitFor(20);
+
+              expect(unhandled).toEqual([]);
+              expect(warnSpy).toHaveBeenCalledTimes(1);
+              // Rolled back so the next best block still sees the specVersion change
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+              // Upgrade is still pending, getRuntimeVersion() waits for it
+              let resolvedVersion: SubstrateRuntimeVersion | undefined;
+              const pending = api.getRuntimeVersion().then((v) => (resolvedVersion = v));
+              await waitFor(20);
+              expect(resolvedVersion).toBeUndefined();
+
+              // Next best block carries the same upgraded runtime and retries cleanly
+              metadataAvailable = true;
+              const nextBlock = simulator.nextNewBlock();
+              simulator.notify(nextBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await pending;
+              expect(resolvedVersion?.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(upgradedAt).toHaveLength(1);
+            });
+
+            it('should serialize concurrent bestBlock events while a runtime upgrade is in progress', async () => {
+              const originalRuntime = api.runtimeVersion;
+              const gate = deferred<any>();
+              let fetchAttempts = 0;
+
+              vi.spyOn(api as any, 'fetchMetadata').mockImplementation(async () => {
+                fetchAttempts += 1;
+                return gate.promise;
+              });
+
+              simulator.notify(simulator.nextBestBlock());
+              simulator.notify(simulator.nextNewBlock({ withRuntime: true }));
+              simulator.notify(simulator.nextBestBlock());
+
+              await vi.waitFor(() => expect(fetchAttempts).toBe(1));
+
+              // Another bestBlock arrives while the first metadata fetch is still in flight
+              simulator.notify(simulator.nextNewBlock());
+              simulator.notify(simulator.nextBestBlock());
+              await waitFor(20);
+
+              expect(fetchAttempts).toBe(1);
+
+              gate.resolve(api.metadata);
+              await vi.waitFor(() => expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1));
+              expect(fetchAttempts).toBe(1);
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

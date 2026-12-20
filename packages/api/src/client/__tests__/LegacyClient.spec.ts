@@ -8,6 +8,7 @@ import * as $ from '@dedot/shape';
 import { createShape } from '@dedot/shape';
 import {
   blake2_256,
+  deferred,
   HexString,
   hexToU8a,
   keccak_256,
@@ -1063,6 +1064,143 @@ describe('LegacyClient', () => {
 
           expect(newVersion?.specVersion).toEqual(nextRuntime.specVersion);
           expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
+        });
+
+        it('should not warn or leak pending state when disconnected during an in-flight check', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const rpcGate = deferred<RuntimeVersion>();
+
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              return rpcGate.promise;
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await waitFor(20);
+
+          await api.disconnect();
+
+          // Late RPC resolves after disconnect/cleanUp
+          rpcGate.resolve({
+            ...MockedRuntimeVersion,
+            specVersion: MockedRuntimeVersion.specVersion + 1,
+          } as RuntimeVersion);
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).not.toHaveBeenCalled();
+
+          // Reconnecting the same instance starts with fresh state: non-upgrade blocks are not checked
+          const atBlockRequests: HexString[] = [];
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              atBlockRequests.push(params[0]);
+              return MockedRuntimeVersion;
+            },
+          });
+
+          await api.connect();
+          notifyBestBlock(101, false);
+          await waitFor(20);
+          expect(atBlockRequests).toEqual([]);
+        });
+
+        it('should reject pending getRuntimeVersion() on disconnect instead of hanging', async () => {
+          vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          let metadataRequests = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => (params?.[0] ? nextRuntime : MockedRuntimeVersion),
+            state_call: async () => {
+              metadataRequests += 1;
+              throw new Error('Metadata is not available');
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(metadataRequests).toBeGreaterThan(0));
+          await waitFor(20);
+
+          const pending = api.getRuntimeVersion();
+          await api.disconnect();
+
+          await expect(pending).rejects.toThrow('Make sure to call `.connect()` method first');
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should release waiting getRuntimeVersion() immediately when reconnection applies the upgrade', async () => {
+          vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          let metadataAvailable = false;
+          let metadataRequests = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async () => nextRuntime,
+            state_call: async () => {
+              metadataRequests += 1;
+              if (!metadataAvailable) throw new Error('Metadata is not available');
+              return '0x';
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(metadataRequests).toBeGreaterThan(0));
+          await waitFor(20);
+
+          const pending = api.getRuntimeVersion();
+
+          // Reconnect applies the new runtime version & metadata before any new block arrives
+          metadataAvailable = true;
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+
+          const resolved = await pending;
+          expect(resolved.specVersion).toEqual(nextRuntime.specVersion);
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should pass block hash to state_getMetadata fallback during runtime upgrade', async () => {
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          const stateGetMetadataCalls: unknown[][] = [];
+          const defaultGetMetadata = provider.rpcRequests.state_getMetadata;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => (params?.[0] ? nextRuntime : MockedRuntimeVersion),
+            state_call: async (params) => {
+              if (params[0] === 'Metadata_metadata_versions') {
+                // Compact len 1 + u32 LE 15
+                return '0x040f000000';
+              }
+              throw new Error('Metadata_metadata_at_version failed');
+            },
+            state_getMetadata: async (params) => {
+              stateGetMetadataCalls.push(params);
+              return defaultGetMetadata(params);
+            },
+          });
+
+          const upgradedBlock = new Promise<HexString>((resolve) => {
+            api.once('runtimeUpgraded', (_, at) => resolve(at.hash));
+          });
+
+          notifyBestBlock(100, true);
+          const hash = await upgradedBlock;
+
+          expect(stateGetMetadataCalls).toEqual([[hash]]);
+          expect(unhandled).toEqual([]);
         });
       });
     });

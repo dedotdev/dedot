@@ -45,6 +45,7 @@ import type {
   ApiEvent,
   ApiOptions,
   BlockExplorer,
+  BlockInfo,
   EventHandlerFn,
   IChainSpec,
   ISubstrateClient,
@@ -289,7 +290,7 @@ export abstract class BaseSubstrateClient<
     try {
       return $Metadata.tryDecode(await this.callAt(hash).metadata.metadata());
     } catch {
-      return await this.rpc.state_getMetadata();
+      return hash ? await this.rpc.state_getMetadata(hash) : await this.rpc.state_getMetadata();
     }
   }
 
@@ -332,6 +333,7 @@ export abstract class BaseSubstrateClient<
     this._metadata = undefined;
     this._genesisHash = undefined;
     this._runtimeVersion = undefined;
+    this.doneRuntimeUpgrade();
     this._localCache = undefined;
     this._apiAtCache.clear();
     this.cleanupStalingDetection();
@@ -537,17 +539,57 @@ export abstract class BaseSubstrateClient<
   protected doneRuntimeUpgrade() {
     if (!this._runtimeUpgrading) return;
 
-    this._runtimeUpgrading.resolve();
-
-    setTimeout(() => {
-      this._runtimeUpgrading = undefined;
-    });
+    const upgrading = this._runtimeUpgrading;
+    this._runtimeUpgrading = undefined;
+    upgrading.resolve();
   }
 
   protected async ensureRuntimeUpgraded() {
     if (!this._runtimeUpgrading) return;
 
     await this._runtimeUpgrading.promise;
+  }
+
+  protected async applyRuntimeUpgrade(
+    runtimeVersion: SubstrateRuntimeVersion,
+    block: BlockInfo,
+    hash?: BlockHash,
+  ): Promise<void> {
+    if (!this._runtimeVersion) return;
+
+    // Check if the spec version has actually changed
+    if (runtimeVersion.specVersion === this._runtimeVersion.specVersion) {
+      // If a previous attempt failed after starting the upgrade and the new runtime got applied
+      // meanwhile (e.g: on reconnection), release callers of `getRuntimeVersion()` waiting for it
+      this.doneRuntimeUpgrade();
+      return;
+    }
+
+    // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
+    if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
+
+    const prevRuntimeVersion = this._runtimeVersion;
+    this._runtimeVersion = runtimeVersion;
+
+    try {
+      const newMetadata = await this.fetchMetadata(hash, this._runtimeVersion);
+      if (this._runtimeVersion !== runtimeVersion) return;
+
+      await this.setupMetadata(newMetadata);
+    } catch (e) {
+      // Roll back so the next attempt detects the change again (only if nothing else updated/cleared it)
+      if (this._runtimeVersion === runtimeVersion) {
+        this._runtimeVersion = prevRuntimeVersion;
+      }
+      throw e;
+    }
+
+    if (this._runtimeVersion !== runtimeVersion) return;
+
+    // @ts-ignore
+    this.emit('runtimeUpgraded', this._runtimeVersion, block);
+
+    this.doneRuntimeUpgrade();
   }
 
   /// --- Public APIs ---

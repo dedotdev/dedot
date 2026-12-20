@@ -204,6 +204,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
       }
 
       await this.setupMetadata(metadata);
+      this.doneRuntimeUpgrade();
     }
 
     if (shouldInitialize) {
@@ -237,20 +238,33 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   }
 
   protected subscribeRuntimeUpgrades() {
-    this.chainHead.on('bestBlock', this.onRuntimeUpgrade);
+    let checking = false;
+
+    this.chainHead.on('bestBlock', async (block: PinnedBlock) => {
+      if (checking || !block.runtime) return;
+      if (block.runtime.specVersion === this._runtimeVersion?.specVersion && !this._runtimeUpgrading) return;
+
+      checking = true;
+
+      try {
+        await this.onRuntimeUpgrade(block);
+      } catch (e) {
+        if (this._runtimeVersion) {
+          console.warn(
+            `Failed to check runtime upgrade at block #${block.number}, retrying on the next best block...`,
+            e,
+          );
+        }
+      } finally {
+        checking = false;
+      }
+    });
+
     this.#subscribeStalingDetection();
   }
 
   protected onRuntimeUpgrade = async (block: PinnedBlock) => {
-    const runtimeUpgraded = block.runtime && block.runtime.specVersion !== this._runtimeVersion?.specVersion;
-    if (!runtimeUpgraded) return;
-
-    this.startRuntimeUpgrade();
-
-    this._runtimeVersion = block.runtime;
-
-    const newMetadata = await this.fetchMetadata(undefined, this._runtimeVersion);
-    await this.setupMetadata(newMetadata);
+    if (!block.runtime) return;
 
     const blockInfo: BlockInfo = {
       hash: block.hash,
@@ -259,9 +273,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
       runtimeUpgraded: block.runtimeUpgraded === true,
     };
 
-    this.emit('runtimeUpgraded', this._runtimeVersion, blockInfo);
-
-    this.doneRuntimeUpgrade();
+    await this.applyRuntimeUpgrade(block.runtime, blockInfo);
   };
 
   protected override async setMetadata(metadata: Metadata) {

@@ -1,6 +1,6 @@
 import { type JsonRpcProvider, MaxRetryAttemptedError, WsProvider } from '@dedot/providers';
 import { type IStorage } from '@dedot/storage';
-import { JsonRpcV2NotSupportedError } from '@dedot/utils';
+import { deferred, JsonRpcV2NotSupportedError } from '@dedot/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BaseSubstrateClient } from '../BaseSubstrateClient.js';
 import MockProvider from './MockProvider.js';
@@ -44,6 +44,10 @@ class MockBaseSubstrateClient extends BaseSubstrateClient {
   // Expose protected methods for testing
   public exposedSafeSetMetadataToCache(key: string, value: string): Promise<void> {
     return this.safeSetMetadataToCache(key, value);
+  }
+
+  public exposedApplyRuntimeUpgrade(runtimeVersion: any, block: any, hash?: any): Promise<void> {
+    return this.applyRuntimeUpgrade(runtimeVersion, block, hash);
   }
 
   // Implement abstract methods
@@ -463,6 +467,45 @@ describe('BaseSubstrateClient', () => {
       vi.spyOn(client as any, 'doInitialize').mockRejectedValue(new Error('weird endpoint'));
 
       await expect(client.connect()).rejects.toThrow(MaxRetryAttemptedError);
+    });
+  });
+
+  describe('runtime upgrade lifecycle', () => {
+    it('clears _runtimeUpgrading synchronously so back-to-back upgrades do not resolve early', async () => {
+      const client = new MockBaseSubstrateClient();
+      (client as any)._runtimeVersion = { specVersion: 1, apis: {} };
+
+      const secondMetaGate = deferred<any>();
+      let fetchCalls = 0;
+      vi.spyOn(client as any, 'fetchMetadata').mockImplementation(async () => {
+        fetchCalls += 1;
+        return fetchCalls === 1 ? ({ latest: {} } as any) : secondMetaGate.promise;
+      });
+      vi.spyOn(client as any, 'setupMetadata').mockResolvedValue(undefined);
+
+      const block1 = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
+      const block2 = { hash: '0x02', number: 2, parent: '0x01', runtimeUpgraded: true };
+
+      // First upgrade completes; immediately start a second upgrade in the same tick (before any setTimeout)
+      await client.exposedApplyRuntimeUpgrade({ specVersion: 2, apis: {} }, block1);
+      const secondUpgrade = client.exposedApplyRuntimeUpgrade({ specVersion: 3, apis: {} }, block2);
+
+      let resolvedEarly = false;
+      const versionPromise = client.getRuntimeVersion().then((v) => {
+        resolvedEarly = true;
+        return v;
+      });
+
+      // Flush microtasks — second upgrade is still awaiting metadata, so getRuntimeVersion() must wait
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(resolvedEarly).toBe(false);
+
+      secondMetaGate.resolve({ latest: {} });
+      await secondUpgrade;
+
+      const version = await versionPromise;
+      expect(version.specVersion).toBe(3);
     });
   });
 });
