@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { JsonRpcRequest, JsonRpcResponseNotification } from '../../types.js';
+import { ConnectionStatus, JsonRpcRequest, JsonRpcResponseNotification } from '../../types.js';
 import { SubscriptionProvider } from '../SubscriptionProvider.js';
 
 class MockSubscriptionProvider extends SubscriptionProvider {
@@ -8,6 +8,11 @@ class MockSubscriptionProvider extends SubscriptionProvider {
 
   constructor() {
     super();
+    this._setStatus('connected');
+  }
+
+  public setStatus(status: ConnectionStatus) {
+    this._setStatus(status);
   }
 
   protected override async doSend(request: JsonRpcRequest): Promise<void> {
@@ -284,5 +289,31 @@ describe('SubscriptionProvider', () => {
     provider.cleanUp();
     expect(provider.unsubscribedSubkeys.length).toBe(0);
     expect(provider.pendingNotifications).toEqual({});
+  });
+
+  it('removes local state without sending unsubscribe RPC or recording subkey when disconnected', async () => {
+    provider.onDoSend = (req) => {
+      if (req.method === 'chain_subscribeNewHeads') {
+        provider.receiveResponse(req.id as number, 'sub-1');
+      }
+    };
+
+    const sub = await provider.subscribe(
+      {
+        subname: 'chain_newHead',
+        subscribe: 'chain_subscribeNewHeads',
+        params: [],
+        unsubscribe: 'chain_unsubscribeNewHeads',
+      },
+      vi.fn(),
+    );
+
+    const sentBefore = provider.sentRequests.length;
+    provider.setStatus('disconnected');
+
+    await sub.unsubscribe();
+
+    expect(provider.sentRequests.length).toBe(sentBefore);
+    expect(provider.unsubscribedSubkeys.has('chain_newHead::sub-1')).toBe(false);
   });
 });

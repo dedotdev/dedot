@@ -187,21 +187,28 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
 
     const subscription: JsonRpcSubscription = {
       unsubscribe: async () => {
-        if (this._subscriptions[subkey]?.subscription !== subscription) return;
+        if (this._subscriptions[subkey] !== substate) return;
 
         delete this._subscriptions[subkey];
         delete this._pendingNotifications[subkey];
+
+        // If the connection is already down, the server dropped this subscription with the old
+        // connection; avoid recording a stale subkey or queuing a stale unsubscribe onto the next socket
+        if (this.status !== 'connected') return;
+
         this._unsubscribedSubkeys.set(subkey, true);
         await this.send(unsubscribe, [subscriptionId]);
       },
       subscriptionId,
     };
 
-    this._subscriptions[subkey] = {
+    const substate: SubscriptionState = {
       input,
       callback,
       subscription,
     };
+
+    this._subscriptions[subkey] = substate;
 
     // Handle pending notifications
     if (this._pendingNotifications[subkey]) {

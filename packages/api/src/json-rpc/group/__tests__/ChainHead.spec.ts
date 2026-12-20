@@ -296,29 +296,29 @@ describe('ChainHead', () => {
     it('does not log queue cancellation errors when unfollowing with queued follow events', async () => {
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       try {
-        notifyInitializedEvent();
-        await chainHead.follow();
+        // Hold chainHead_v1_header so #onFollowEvent('initialized') stays in flight inside
+        // #followResponseQueue while a second follow event sits queued behind it
+        const headerStarted = deferred<void>();
+        provider.setRpcRequest('chainHead_v1_header', () => {
+          headerStarted.resolve();
+          return new Promise(() => {});
+        });
 
-        // Delay chainHead_v1_header so a second follow event stays queued in #followResponseQueue
-        let resolveHeader: (value: any) => void = () => {};
-        provider.setRpcRequest(
-          'chainHead_v1_header',
-          () =>
-            new Promise((resolve) => {
-              resolveHeader = resolve;
-            }),
-        );
+        const followPromise = chainHead.follow();
+        await vi.waitFor(() => expect(providerSubscribe).toHaveBeenCalledTimes(1));
+        await providerSubscribe.mock.results[0].value;
 
-        notify(simulator.subscriptionId, simulator.nextNewBlock());
-        notify(simulator.subscriptionId, simulator.nextNewBlock());
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        // Deliver initialized (blocks on chainHead_v1_header) and a second event (queued behind it)
+        provider.notify(simulator.subscriptionId, simulator.initializedEvent);
+        provider.notify(simulator.subscriptionId, simulator.nextNewBlock());
+        await headerStarted.promise;
 
-        // unfollow() calls #cleanUp() -> #followResponseQueue.clear()
+        // unfollow() calls #cleanUp() -> #followResponseQueue.clear(), rejecting the queued event
         await chainHead.unfollow();
-        resolveHeader('0x');
         await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(consoleErrorSpy).not.toHaveBeenCalled();
+        void followPromise;
       } finally {
         consoleErrorSpy.mockRestore();
       }

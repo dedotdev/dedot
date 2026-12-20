@@ -582,7 +582,8 @@ export class WsProvider extends SubscriptionProvider {
 
     // re-subscribe to previous subscriptions if this is a reconnect
     Object.keys(this._subscriptions).forEach((subkey) => {
-      const { input, callback, subscription } = this._subscriptions[subkey];
+      const oldSubstate = this._subscriptions[subkey];
+      const { input, callback, subscription } = oldSubstate;
 
       if (NO_RESUBSCRIBE_PREFIXES.some((prefix) => input.subscribe.startsWith(prefix))) {
         delete this._subscriptions[subkey];
@@ -591,14 +592,19 @@ export class WsProvider extends SubscriptionProvider {
 
       this.subscribe(input, callback)
         .then((newsub) => {
+          const newSubkey = `${input.subname}::${newsub.subscriptionId}`;
+
           // Remove the old subscription record unless the new connection reused the same subkey
-          if (this._subscriptions[subkey]?.subscription === subscription) {
+          if (this._subscriptions[subkey] === oldSubstate) {
             delete this._subscriptions[subkey];
           }
 
-          // This is a bit of a hack, but we need to update the subscription object
-          // So that the old/prev-unsubscribe method will work correctly
+          // Update the caller's subscription object in place and point the new record at it
+          // so subsequent reconnects keep updating the same caller handle
           Object.assign(subscription, newsub);
+          if (this._subscriptions[newSubkey]?.subscription === newsub) {
+            this._subscriptions[newSubkey].subscription = subscription;
+          }
         })
         .catch((e) => {
           // The new connection did not take the subscription (e.g: the endpoint does not answer).
