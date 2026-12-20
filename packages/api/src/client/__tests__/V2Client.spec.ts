@@ -1698,6 +1698,92 @@ describe(
               // connectPromise stays pending after disconnect (caller cancelled via disconnect); avoid unused warning
               expect(connectPromise).toBeInstanceOf(Promise);
             });
+
+            it('should still emit ready on reconnect when an in-band runtime upgrade commits first on the same connection', async () => {
+              api.chainHead.clearCache();
+              const originalRuntime = api.runtimeVersion;
+              const v2Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 1 };
+
+              const cacheGetStarted = deferred<void>();
+              const cacheGetGate = deferred<string | null>();
+              const cacheStorage = {
+                get: async () => {
+                  cacheGetStarted.resolve();
+                  return cacheGetGate.promise;
+                },
+                set: async (_k: string, v: string) => v,
+                remove: async () => {},
+                clear: async () => {},
+                length: async () => 0,
+                keys: async () => [],
+              };
+
+              (api as any)._options.cacheMetadata = true;
+              (api as any)._options.cacheStorage = cacheStorage;
+              (api as any)._localCache = cacheStorage;
+
+              let counter = 1;
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: '0x0410000000',
+                    } as OperationCallDone);
+                  } else if (fnName === 'Metadata_metadata_at_version') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV16,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockResolvedValue(v2Runtime as any);
+
+              let readyCount = 0;
+              const ready = new Promise<void>((resolve) => {
+                api.on('ready', () => {
+                  readyCount += 1;
+                  resolve();
+                });
+              });
+              const upgraded = new Promise<void>((resolve) => api.once('runtimeUpgraded', () => resolve()));
+
+              // Single reconnect pauses inside setupMetadata's cache lookup
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await cacheGetStarted.promise;
+
+              // In-band bestBlock with new runtime commits v2 (V16) on this same connection
+              simulator.notify(simulator.nextBestBlock());
+              const upgradedBlock = simulator.nextNewBlock({ withRuntime: true });
+              simulator.notify(upgradedBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await upgraded;
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+
+              // Now release reconnect's cache lookup with older V15 metadata
+              cacheGetGate.resolve(rawMetadataV15);
+              await ready;
+
+              // Reconnect must still emit 'ready' without overwriting the V16 metadata committed in-band
+              expect(readyCount).toBe(1);
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

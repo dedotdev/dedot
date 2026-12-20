@@ -1291,6 +1291,72 @@ describe('LegacyClient', () => {
           expect(stateGetMetadataCalls).toEqual([[hash]]);
           expect(unhandled).toEqual([]);
         });
+
+        it('should still emit ready on reconnect when an in-band runtime upgrade commits first on the same connection', async () => {
+          const v2Runtime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          const cacheGetStarted = deferred<void>();
+          const cacheGetGate = deferred<string | null>();
+          const cacheStorage = {
+            get: async () => {
+              cacheGetStarted.resolve();
+              return cacheGetGate.promise;
+            },
+            set: async (_k: string, v: string) => v,
+            remove: async () => {},
+            clear: async () => {},
+            length: async () => 0,
+            keys: async () => [],
+          };
+
+          (api as any)._options.cacheMetadata = true;
+          (api as any)._options.cacheStorage = cacheStorage;
+          (api as any)._localCache = cacheStorage;
+
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async () => v2Runtime,
+            state_call: async (params) => {
+              if (params[0] === 'Metadata_metadata_versions') {
+                return '0x0410000000';
+              }
+              throw new Error('force state_getMetadata fallback');
+            },
+            state_getMetadata: async () => westendMetadataV16,
+          });
+
+          let readyCount = 0;
+          const ready = new Promise<void>((resolve) => {
+            api.on('ready', () => {
+              readyCount += 1;
+              resolve();
+            });
+          });
+          const upgraded = new Promise<void>((resolve) => api.once('runtimeUpgraded', () => resolve()));
+
+          // Single reconnect pauses inside setupMetadata's cache lookup
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+          await cacheGetStarted.promise;
+
+          // An in-band runtime upgrade on this same connection commits v2 (V16) first
+          notifyBestBlock(100, true);
+          await upgraded;
+          expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+          expect(api.metadata.version).toBe('V16');
+
+          // Now release reconnect's cache lookup with older V15 metadata
+          cacheGetGate.resolve(unwrapOpaqueMetadata(staticSubstrateV15));
+          await ready;
+
+          // Reconnect must still emit 'ready' without overwriting the V16 metadata committed in-band
+          expect(readyCount).toBe(1);
+          expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+          expect(api.metadata.version).toBe('V16');
+          expect(unhandled).toEqual([]);
+        });
       });
     });
   });

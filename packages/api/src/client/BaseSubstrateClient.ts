@@ -96,6 +96,9 @@ export abstract class BaseSubstrateClient<
   #initFailures: number = 0;
   // The endpoints those failures happened on
   #initFailedEndpoints: Set<string | undefined> = new Set();
+  // Monotonic counter bumped on each onConnected() and cleanUp() so superseded or
+  // disconnected initialization attempts skip emitting 'ready' and mutating state
+  #initGeneration: number = 0;
 
   protected constructor(
     public rpcVersion: RpcVersion,
@@ -133,15 +136,21 @@ export abstract class BaseSubstrateClient<
     }
   }
 
+  protected get initGeneration(): number {
+    return this.#initGeneration;
+  }
+
   protected async setupMetadata(
     preloadMetadata: Metadata | undefined,
     runtimeVersion: SubstrateRuntimeVersion | undefined = this._runtimeVersion,
+    generation?: number,
   ) {
     const initialRuntimeVersion = this._runtimeVersion;
     const initialGenesisHash = this._genesisHash;
     const isStale = () =>
       this._runtimeVersion !== initialRuntimeVersion ||
-      Boolean(initialGenesisHash && this._genesisHash !== initialGenesisHash);
+      Boolean(initialGenesisHash && this._genesisHash !== initialGenesisHash) ||
+      (generation !== undefined && generation !== this.#initGeneration);
 
     let metadata: Metadata | undefined = preloadMetadata;
 
@@ -171,18 +180,22 @@ export abstract class BaseSubstrateClient<
       if (this._options.cacheMetadata) shouldUpdateCache = true;
     }
 
-    if (shouldUpdateCache && this._localCache) {
-      const encodedMetadata = u8aToHex($Metadata.tryEncode(metadata));
-      await this.safeSetMetadataToCache(metadataKey, encodedMetadata);
-    }
-
     if (!metadata) {
       throw new Error('Cannot load metadata');
     }
 
-    // Do not overwrite metadata/registry if the client was disconnected or superseded while awaiting cache/RPC
+    // Do not cache or apply metadata if the client was disconnected or superseded while awaiting cache/RPC
     if (isStale()) {
       return;
+    }
+
+    if (shouldUpdateCache && this._localCache) {
+      const encodedMetadata = u8aToHex($Metadata.tryEncode(metadata));
+      await this.safeSetMetadataToCache(metadataKey, encodedMetadata);
+
+      if (isStale()) {
+        return;
+      }
     }
 
     await this.setMetadata(metadata);
@@ -342,6 +355,7 @@ export abstract class BaseSubstrateClient<
   }
 
   protected cleanUp() {
+    this.#initGeneration += 1;
     this.#initialized = false;
     this._registry = undefined;
     this._metadata = undefined;
@@ -411,17 +425,19 @@ export abstract class BaseSubstrateClient<
   }
 
   protected onConnected = async (endpoint?: string) => {
+    const generation = ++this.#initGeneration;
     // Remember what we knew before this attempt, so a failed re-initialization can be rolled back
     const prevRuntimeVersion = this._runtimeVersion;
 
     try {
-      const ready = await this.initialize();
-      if (ready === false) return;
+      await this.initialize();
+      if (generation !== this.#initGeneration) return;
 
       this.#initialized = true;
       this.#initFailures = 0;
       this.#initFailedEndpoints.clear();
     } catch (e: any) {
+      if (generation !== this.#initGeneration) return;
       // @ts-ignore — keep emitting 'error' for external observability
       this.emit('error', e);
 
@@ -516,16 +532,19 @@ export abstract class BaseSubstrateClient<
 
   protected onDisconnected = async () => {};
 
-  protected async initialize(): Promise<boolean> {
+  protected async initialize() {
+    const generation = this.#initGeneration;
     await this.initializeLocalCache();
-    if ((await this.doInitialize()) === false) return false;
+    if (generation !== this.#initGeneration) return;
+
+    await this.doInitialize();
+    if (generation !== this.#initGeneration) return;
 
     // @ts-ignore
     this.emit('ready');
-    return true;
   }
 
-  protected async doInitialize(): Promise<boolean | void> {
+  protected async doInitialize() {
     throw new Error('Unimplemented!');
   }
 

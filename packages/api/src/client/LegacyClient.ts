@@ -107,7 +107,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize(): Promise<boolean | void> {
+  protected override async doInitialize() {
+    const generation = this.initGeneration;
     // Determine if this is the first initialization
     const shouldInitialize = !this._genesisHash;
 
@@ -118,12 +119,13 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
         this.#getRuntimeVersion(),
         (await this.shouldPreloadMetadata()) ? this.fetchMetadata() : Promise.resolve(undefined),
       ]);
+      if (generation !== this.initGeneration) return;
 
       this._genesisHash = genesisHash;
       this._runtimeVersion = runtimeVersion;
 
-      await this.setupMetadata(metadata);
-      if (this._runtimeVersion !== runtimeVersion || !this._genesisHash) return false;
+      await this.setupMetadata(metadata, runtimeVersion, generation);
+      if (generation !== this.initGeneration) return;
 
       // Initialize block explorer
       this._blockExplorer = new LegacyBlockExplorer(this);
@@ -133,13 +135,13 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     } else {
       // Reconnect: Only fetch runtime version to check for changes
       const newRuntimeVersion = await this.#getRuntimeVersion();
-      if (!this._genesisHash) return false;
+      if (generation !== this.initGeneration) return;
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
         const prevRuntimeVersion = this._runtimeVersion;
-        await this.setupMetadata(undefined, newRuntimeVersion);
-        if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return false;
+        await this.setupMetadata(undefined, newRuntimeVersion, generation);
+        if (generation !== this.initGeneration || this._runtimeVersion !== prevRuntimeVersion) return;
 
         this._runtimeVersion = newRuntimeVersion;
         this.doneRuntimeUpgrade();
