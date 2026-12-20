@@ -1466,6 +1466,50 @@ describe('LegacyClient', () => {
       await api2.clearCache();
       await api2.disconnect();
     });
+
+    it('should load upgraded metadata from local cache on reconnect without fetching over RPC', async () => {
+      const store = new Map<string, string>();
+      const cacheStorage = {
+        get: async (k: string) => store.get(k) ?? null,
+        set: async (k: string, v: string) => {
+          store.set(k, v);
+          return v;
+        },
+        remove: async (k: string) => {
+          store.delete(k);
+        },
+        clear: async () => {
+          store.clear();
+        },
+        length: async () => store.size,
+        keys: async () => Array.from(store.keys()),
+      };
+
+      const api = await LegacyClient.new({ provider, cacheMetadata: true, cacheStorage });
+      const newSpecVersion = api.runtimeVersion.specVersion + 1;
+
+      // Pre-populate the cache entry for the upgraded spec version
+      const newKey = `RAW_META/${api.genesisHash}/${newSpecVersion}`;
+      store.set(newKey, unwrapOpaqueMetadata(staticSubstrateV15));
+
+      provider.setRpcRequest(
+        'state_getRuntimeVersion',
+        () => ({ ...MockedRuntimeVersion, specVersion: newSpecVersion }) as RuntimeVersion,
+      );
+
+      const providerSendSpy = vi.spyOn(provider, 'send');
+      const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+
+      provider.setStatus('disconnected');
+      provider.setStatus('connected');
+      await ready;
+
+      expect(api.runtimeVersion.specVersion).toBe(newSpecVersion);
+      expect(providerSendSpy).not.toHaveBeenCalledWith('state_call', expect.anything());
+      expect(providerSendSpy).not.toHaveBeenCalledWith('state_getMetadata', expect.anything());
+
+      await api.disconnect();
+    });
   });
 
   describe('hasher detection', () => {

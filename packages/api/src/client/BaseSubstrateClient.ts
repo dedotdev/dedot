@@ -133,16 +133,19 @@ export abstract class BaseSubstrateClient<
     }
   }
 
-  protected async setupMetadata(preloadMetadata: Metadata | undefined) {
+  protected async setupMetadata(
+    preloadMetadata: Metadata | undefined,
+    runtimeVersion: SubstrateRuntimeVersion | undefined = this._runtimeVersion,
+  ) {
     let metadata: Metadata | undefined = preloadMetadata;
 
     let shouldUpdateCache = !!metadata;
 
     if (!metadata) {
-      metadata = this.getMetadataFromOptions(this._runtimeVersion);
+      metadata = this.getMetadataFromOptions(runtimeVersion);
     }
 
-    const metadataKey = this.currentMetadataKey;
+    const metadataKey = this.getMetadataKey(runtimeVersion);
     try {
       if (this._localCache && this._options.cacheMetadata) {
         if (!metadata) {
@@ -158,7 +161,7 @@ export abstract class BaseSubstrateClient<
       }
     } finally {
       if (!metadata) {
-        metadata = await this.fetchMetadata();
+        metadata = await this.fetchMetadata(undefined, runtimeVersion);
 
         if (this._options.cacheMetadata) shouldUpdateCache = true;
       }
@@ -571,26 +574,15 @@ export abstract class BaseSubstrateClient<
     // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
     if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
 
-    // Fetch metadata before mutating `_runtimeVersion` so concurrent reconnects (`onConnected`)
-    // and sync readers never observe uncommitted `runtimeVersion` paired with old metadata.
+    // Fetch & set up metadata before committing `_runtimeVersion` so concurrent reconnects
+    // (`onConnected`) and sync readers never observe uncommitted `runtimeVersion` paired with old metadata.
     const newMetadata = await this.fetchMetadata(hash, runtimeVersion);
+    if (this._runtimeVersion !== prevRuntimeVersion) return;
 
-    // Bail if disconnected or superseded (e.g: reconnection already updated `_runtimeVersion`)
+    await this.setupMetadata(newMetadata, runtimeVersion);
     if (this._runtimeVersion !== prevRuntimeVersion) return;
 
     this._runtimeVersion = runtimeVersion;
-
-    try {
-      await this.setupMetadata(newMetadata);
-    } catch (e) {
-      // Roll back so the next attempt detects the change again (only if nothing else updated/cleared it)
-      if (this._runtimeVersion === runtimeVersion) {
-        this._runtimeVersion = prevRuntimeVersion;
-      }
-      throw e;
-    }
-
-    if (this._runtimeVersion !== runtimeVersion) return;
 
     // @ts-ignore
     this.emit('runtimeUpgraded', this._runtimeVersion, block);

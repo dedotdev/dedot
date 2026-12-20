@@ -1470,6 +1470,89 @@ describe(
               expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
               expect(unhandled).toEqual([]);
             });
+
+            it('should not pre-mutate _runtimeVersion during reconnect metadata fetch when cacheMetadata is enabled', async () => {
+              const store = new Map<string, string>();
+              const cacheStorage = {
+                get: async (k: string) => store.get(k) ?? null,
+                set: async (k: string, v: string) => {
+                  store.set(k, v);
+                  return v;
+                },
+                remove: async (k: string) => {
+                  store.delete(k);
+                },
+                clear: async () => {
+                  store.clear();
+                },
+                length: async () => store.size,
+                keys: async () => Array.from(store.keys()),
+              };
+
+              // Populate local cache with v1 metadata so shouldPreloadMetadata() returns false on reconnect
+              const originalRuntime = api.runtimeVersion;
+              (api as any)._options.cacheMetadata = true;
+              (api as any)._options.cacheStorage = cacheStorage;
+              (api as any)._localCache = cacheStorage;
+              store.set(`RAW_META/${api.genesisHash}/${originalRuntime.specVersion}`, rawMetadataV15);
+
+              let metadataVersionCalls = 0;
+              let counter = 1;
+              const upgradedSpec = {
+                ...mockedRuntime,
+                specVersion: originalRuntime.specVersion + 1,
+              };
+
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    metadataVersionCalls += 1;
+                    // First reconnect stalls inside setupMetadata's cache-miss fetch; second succeeds
+                    if (metadataVersionCalls >= 2) {
+                      simulator.notify({
+                        operationId: opId,
+                        event: 'operationCallDone',
+                        output: '0x040f000000',
+                      } as OperationCallDone);
+                    }
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockResolvedValue(upgradedSpec as any);
+
+              // First reconnect hits cache miss for v2 and stalls inside setupMetadata() -> fetchMetadata()
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await vi.waitFor(() => expect(metadataVersionCalls).toBe(1));
+
+              // _runtimeVersion must still be v1 while setupMetadata's network fetch is in flight
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+              // Second reconnect must still see v2 !== v1 and complete metadata setup
+              const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await ready;
+
+              expect(metadataVersionCalls).toBe(2);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(store.has(`RAW_META/${api.genesisHash}/${originalRuntime.specVersion + 1}`)).toBe(true);
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

@@ -201,9 +201,8 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
         metadata = await this.fetchMetadata(undefined, newBestRuntime);
       }
 
+      await this.setupMetadata(metadata, newBestRuntime);
       this._runtimeVersion = newBestRuntime;
-
-      await this.setupMetadata(metadata);
       this.doneRuntimeUpgrade();
     }
 

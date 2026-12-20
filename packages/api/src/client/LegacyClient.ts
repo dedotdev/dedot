@@ -135,10 +135,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
-        const metadata = await this.fetchMetadata(undefined, newRuntimeVersion);
+        await this.setupMetadata(undefined, newRuntimeVersion);
         this._runtimeVersion = newRuntimeVersion;
-
-        await this.setupMetadata(metadata);
         this.doneRuntimeUpgrade();
       }
     }
