@@ -1,7 +1,17 @@
-import { Deferred, deferred, noop } from '@dedot/utils';
+import { Deferred, deferred } from '../deferred.js';
+import { DedotError } from '../error.js';
+import { noop } from '../misc.js';
 
 export type WorkItem<T = any> = (...args: any[]) => Promise<T> | T;
 type Work = { work: WorkItem; defer: Deferred<any> };
+
+/**
+ * Thrown when queued or in-flight work in an `AsyncQueue` is cancelled via `clear()`,
+ * `cancelCurrentWork()`, or `cancel()`.
+ */
+export class AsyncQueueCancelledError extends DedotError {
+  name = 'AsyncQueueCancelledError';
+}
 
 /**
  * @name AsyncQueue
@@ -36,7 +46,7 @@ export class AsyncQueue {
    */
   clear() {
     this._works.forEach(({ defer }) => {
-      defer.reject(new Error('Queue cleaned'));
+      defer.reject(new AsyncQueueCancelledError('Queue cleaned'));
     });
 
     this._works = [];
@@ -46,7 +56,7 @@ export class AsyncQueue {
    * Cancel the current work & clear the queue
    */
   cancel() {
-    this.cancelCurrentWork();
+    this.#cancelCurrentWork(false);
     this.clear();
   }
 
@@ -54,11 +64,20 @@ export class AsyncQueue {
    * Cancel the current work if there is any work is going on
    */
   cancelCurrentWork() {
+    this.#cancelCurrentWork(true);
+  }
+
+  #cancelCurrentWork(dequeueNext: boolean) {
     if (!this._currentWork) return;
 
-    this._currentWork.defer.reject(new Error('Work cancelled'));
+    const current = this._currentWork;
     this._currentWork = undefined;
     this._working = false;
+    current.defer.reject(new AsyncQueueCancelledError('Work cancelled'));
+
+    if (dequeueNext) {
+      this.dequeue().catch(noop);
+    }
   }
 
   get size() {
@@ -72,22 +91,34 @@ export class AsyncQueue {
   protected async dequeue(): Promise<void> {
     if (this._working) return;
 
-    this._currentWork = this._works.shift();
-    if (!this._currentWork) return;
+    const currentWork = this._works.shift();
+    if (!currentWork) return;
 
-    const { defer, work } = this._currentWork;
+    this._currentWork = currentWork;
+    this._working = true;
+
+    const { defer, work } = currentWork;
+    let settledAsCurrent = false;
 
     try {
-      this._working = true;
       const result = await work(this);
+      if (this._currentWork !== currentWork) return;
+
+      settledAsCurrent = true;
       this._working = false;
+      this._currentWork = undefined;
       defer.resolve(result);
     } catch (e: any) {
+      if (this._currentWork !== currentWork) return;
+
+      settledAsCurrent = true;
       this._working = false;
+      this._currentWork = undefined;
       defer.reject(e);
     } finally {
-      this._currentWork = undefined;
-      this.dequeue().catch(noop);
+      if (settledAsCurrent) {
+        this.dequeue().catch(noop);
+      }
     }
   }
 }

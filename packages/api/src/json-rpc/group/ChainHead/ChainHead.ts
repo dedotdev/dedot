@@ -21,6 +21,7 @@ import { HashFn } from '@dedot/utils';
 import {
   assert,
   AsyncQueue,
+  AsyncQueueCancelledError,
   deferred,
   Deferred,
   ensurePresence,
@@ -353,7 +354,10 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
               defer.resolve();
             }
           })
-          .catch(console.error); // print this out for logging purpose
+          .catch((error) => {
+            if (error instanceof AsyncQueueCancelledError) return;
+            console.error(error); // print this out for logging purpose
+          });
       });
     } catch (e: any) {
       defer.reject(e);

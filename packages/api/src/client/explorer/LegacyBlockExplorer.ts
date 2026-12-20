@@ -1,6 +1,6 @@
 import { $Header, BlockHash, Header } from '@dedot/codecs';
 import { Unsub } from '@dedot/types';
-import { assert, AsyncQueue, HexString, noop, Signal } from '@dedot/utils';
+import { assert, AsyncQueue, AsyncQueueCancelledError, HexString, noop, Signal } from '@dedot/utils';
 import type { BlockExplorer, BlockInfo } from '../../types.js';
 import type { LegacyClient } from '../LegacyClient.js';
 
@@ -122,6 +122,7 @@ export class LegacyBlockExplorer implements BlockExplorer {
             this.#bestBlockSignal.next(blockInfo);
           })
           .catch((error) => {
+            if (error instanceof AsyncQueueCancelledError) return;
             console.error('Error processing best block:', error);
           });
       })
@@ -184,6 +185,7 @@ export class LegacyBlockExplorer implements BlockExplorer {
             this.#finalizedBlockSignal.next(blockInfo);
           })
           .catch((error) => {
+            if (error instanceof AsyncQueueCancelledError) return;
             console.error('Error processing finalized block:', error);
           });
       })

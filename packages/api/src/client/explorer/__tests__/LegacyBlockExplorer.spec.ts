@@ -515,5 +515,44 @@ describe('LegacyBlockExplorer', () => {
       // Should not cause any errors
       expect(true).toBe(true);
     });
+
+    it('should not log queue cancellation errors when unsubscribing during in-flight block processing', async () => {
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        let resolveHash: (hash: HexString) => void = () => {};
+        mockProvider.setRpcRequest(
+          'chain_getBlockHash',
+          () =>
+            new Promise<HexString>((resolve) => {
+              resolveHash = resolve;
+            }),
+        );
+
+        const unsubBest = explorer.best(() => {});
+        const unsubFinalized = explorer.finalized(() => {});
+        await waitFor();
+
+        // Emit initial blocks, then a gap to trigger an async backfill inside blockQueue
+        mockProvider.notify('subscription-best-0', encodeHeader(createMockHeader(1)));
+        mockProvider.notify('subscription-finalized-1', encodeHeader(createMockHeader(1)));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        mockProvider.notify('subscription-best-0', encodeHeader(createMockHeader(3)));
+        mockProvider.notify('subscription-finalized-1', encodeHeader(createMockHeader(3)));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        // Unsubscribe while blockQueue work is in flight -> triggers blockQueue.cancel()
+        unsubBest();
+        unsubFinalized();
+        resolveHash('0x0000000000000000000000000000000000000000000000000000000000000002');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(consoleErrorSpy).not.toHaveBeenCalled();
+      } finally {
+        consoleErrorSpy.mockRestore();
+        consoleWarnSpy.mockRestore();
+      }
+    });
   });
 });

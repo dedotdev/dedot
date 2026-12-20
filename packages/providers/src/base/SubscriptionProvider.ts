@@ -1,4 +1,4 @@
-import { deferred, Deferred, EventEmitter, isHex, shortenAddress } from '@dedot/utils';
+import { deferred, Deferred, EventEmitter, LRUCache } from '@dedot/utils';
 import { JsonRpcError } from '../error.js';
 import {
   ConnectionStatus,
@@ -25,6 +25,9 @@ interface SubscriptionState {
   subscription: JsonRpcSubscription;
 }
 
+const UNSUBSCRIBED_SUBKEYS_CAPACITY = 1024;
+const UNSUBSCRIBED_SUBKEYS_TTL = 60_000; // 1 minute
+
 /**
  * @name SubscriptionProvider
  * @description
@@ -35,6 +38,8 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
   protected _handlers: Record<JsonRpcRequestId, RequestState>;
   protected _subscriptions: Record<string, SubscriptionState>;
   protected _pendingNotifications: Record<string, JsonRpcResponseNotification[]>;
+  protected _unsubscribedSubkeys: LRUCache;
+  protected _subscribeSubnames: Map<string, Set<string>>;
 
   protected constructor() {
     super();
@@ -43,6 +48,8 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     this._handlers = {};
     this._subscriptions = {};
     this._pendingNotifications = {};
+    this._unsubscribedSubkeys = new LRUCache(UNSUBSCRIBED_SUBKEYS_CAPACITY, UNSUBSCRIBED_SUBKEYS_TTL);
+    this._subscribeSubnames = new Map();
   }
 
   connect(): Promise<this> {
@@ -68,6 +75,8 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     this._handlers = {};
     this._subscriptions = {};
     this._pendingNotifications = {};
+    this._unsubscribedSubkeys.clear();
+    this._subscribeSubnames.clear();
     this.clearEvents();
   }
 
@@ -93,11 +102,17 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
       return;
     }
 
-    const { defer } = handler;
+    const { defer, request } = handler;
 
     if (error) {
       defer.reject(new JsonRpcError(error));
     } else {
+      const subnames = this._subscribeSubnames.get(request.method);
+      if (subnames && (typeof result === 'string' || typeof result === 'number')) {
+        subnames.forEach((subname) => {
+          this._unsubscribedSubkeys.delete(`${subname}::${result}`);
+        });
+      }
       defer.resolve(result);
     }
 
@@ -112,9 +127,12 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     const substate = this._subscriptions[subkey];
 
     // TODO check if there is an handler exists for the subscription
-    // TODO track if the subkey was existed before and has already been canceled
-    //      we'll ignore those pending notifications
     if (!substate) {
+      // Ignore late in-flight notifications for recently unsubscribed subscriptions
+      if (this._unsubscribedSubkeys.has(subkey)) {
+        return;
+      }
+
       if (!this._pendingNotifications[subkey]) {
         this._pendingNotifications[subkey] = [];
       }
@@ -155,31 +173,51 @@ export abstract class SubscriptionProvider extends EventEmitter<ProviderEvent> i
     callback: JsonRpcSubscriptionCallback<T>,
   ): Promise<JsonRpcSubscription> {
     const { subname, subscribe, params, unsubscribe } = input;
+    let subnames = this._subscribeSubnames.get(subscribe);
+    if (!subnames) {
+      subnames = new Set();
+      this._subscribeSubnames.set(subscribe, subnames);
+    }
+    subnames.add(subname);
+
     const subscriptionId = await this.send<string>(subscribe, params);
 
     const subkey = `${subname}::${subscriptionId}`;
+    this._unsubscribedSubkeys.delete(subkey);
 
     const subscription: JsonRpcSubscription = {
       unsubscribe: async () => {
+        if (this._subscriptions[subkey] !== substate) return;
+
         delete this._subscriptions[subkey];
+        delete this._pendingNotifications[subkey];
+
+        // If the connection is already down, the server dropped this subscription with the old
+        // connection; avoid recording a stale subkey or queuing a stale unsubscribe onto the next socket
+        if (this.status !== 'connected') return;
+
+        this._unsubscribedSubkeys.set(subkey, true);
         await this.send(unsubscribe, [subscriptionId]);
       },
       subscriptionId,
     };
 
-    this._subscriptions[subkey] = {
+    const substate: SubscriptionState = {
       input,
       callback,
       subscription,
     };
 
+    this._subscriptions[subkey] = substate;
+
     // Handle pending notifications
     if (this._pendingNotifications[subkey]) {
-      this._pendingNotifications[subkey].forEach((notification) => {
+      const pending = this._pendingNotifications[subkey];
+      delete this._pendingNotifications[subkey];
+
+      pending.forEach((notification) => {
         this._handleNotification(notification);
       });
-
-      delete this._pendingNotifications[subkey];
     }
 
     return subscription;
