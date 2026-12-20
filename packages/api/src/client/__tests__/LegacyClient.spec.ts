@@ -1486,17 +1486,19 @@ describe('LegacyClient', () => {
       };
 
       const api = await LegacyClient.new({ provider, cacheMetadata: true, cacheStorage });
+      expect(api.metadata.version).toBe('V15');
       const newSpecVersion = api.runtimeVersion.specVersion + 1;
 
-      // Pre-populate the cache entry for the upgraded spec version
+      // Pre-populate the cache entry for the upgraded spec version with distinct V16 metadata
       const newKey = `RAW_META/${api.genesisHash}/${newSpecVersion}`;
-      store.set(newKey, unwrapOpaqueMetadata(staticSubstrateV15));
+      store.set(newKey, westendMetadataV16);
 
       provider.setRpcRequest(
         'state_getRuntimeVersion',
         () => ({ ...MockedRuntimeVersion, specVersion: newSpecVersion }) as RuntimeVersion,
       );
 
+      const cacheGetSpy = vi.spyOn(cacheStorage, 'get');
       const providerSendSpy = vi.spyOn(provider, 'send');
       const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
 
@@ -1505,6 +1507,8 @@ describe('LegacyClient', () => {
       await ready;
 
       expect(api.runtimeVersion.specVersion).toBe(newSpecVersion);
+      expect(cacheGetSpy).toHaveBeenCalledWith(newKey);
+      expect(api.metadata.version).toBe('V16');
       expect(providerSendSpy).not.toHaveBeenCalledWith('state_call', expect.anything());
       expect(providerSendSpy).not.toHaveBeenCalledWith('state_getMetadata', expect.anything());
 

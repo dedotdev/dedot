@@ -1,3 +1,5 @@
+import { $Metadata, unwrapOpaqueMetadata } from '@dedot/codecs';
+import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { type JsonRpcProvider, MaxRetryAttemptedError, WsProvider } from '@dedot/providers';
 import { type IStorage } from '@dedot/storage';
 import { deferred, JsonRpcV2NotSupportedError } from '@dedot/utils';
@@ -538,6 +540,46 @@ describe('BaseSubstrateClient', () => {
 
       // Rollback from the failed reconnect must keep v1, never corrupting _runtimeVersion to uncommitted v2
       expect(client.runtimeVersion.specVersion).toBe(1);
+    });
+
+    it('does not overwrite _metadata when disconnected or superseded during setupMetadata cache write', async () => {
+      const client = new MockBaseSubstrateClient();
+      const v1 = { specVersion: 1, apis: {} } as any;
+      const v2 = { specVersion: 2, apis: {} } as any;
+      const v3 = { specVersion: 3, apis: {} } as any;
+      const v2Meta = $Metadata.tryDecode(unwrapOpaqueMetadata(staticSubstrateV15));
+      const v3Meta = { ...v2Meta, marker: 'v3' } as any;
+
+      (client as any)._genesisHash = '0x00';
+      (client as any)._runtimeVersion = v1;
+      (client as any)._options.cacheMetadata = true;
+      (client as any)._localCache = new MockStorage();
+
+      const cacheWriteStarted = deferred<void>();
+      const cacheWriteGate = deferred<void>();
+      vi.spyOn(client as any, 'fetchMetadata').mockResolvedValue(v2Meta);
+      vi.spyOn(client as any, 'safeSetMetadataToCache').mockImplementation(() => {
+        cacheWriteStarted.resolve();
+        return cacheWriteGate.promise;
+      });
+      const setMetadataSpy = vi.spyOn(client as any, 'setMetadata');
+
+      const block = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
+      const upgradePromise = client.exposedApplyRuntimeUpgrade(v2, block);
+
+      await cacheWriteStarted.promise;
+
+      // Another path (e.g. reconnect) advances the client to v3 while v2's cache write is suspended
+      (client as any)._runtimeVersion = v3;
+      (client as any)._metadata = v3Meta;
+
+      cacheWriteGate.resolve();
+      await upgradePromise;
+
+      // Stale v2 must not overwrite v3's metadata/registry or runtimeVersion
+      expect(setMetadataSpy).not.toHaveBeenCalled();
+      expect((client as any)._metadata).toBe(v3Meta);
+      expect(client.runtimeVersion.specVersion).toBe(3);
     });
   });
 });

@@ -196,12 +196,15 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
     const newBestRuntime = await this.chainHead.bestRuntimeVersion();
     if (!this._runtimeVersion || newBestRuntime.specVersion !== this._runtimeVersion.specVersion) {
+      const prevRuntimeVersion = this._runtimeVersion;
       let metadata;
       if (await this.shouldPreloadMetadata()) {
         metadata = await this.fetchMetadata(undefined, newBestRuntime);
       }
 
       await this.setupMetadata(metadata, newBestRuntime);
+      if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return;
+
       this._runtimeVersion = newBestRuntime;
       this.doneRuntimeUpgrade();
     }

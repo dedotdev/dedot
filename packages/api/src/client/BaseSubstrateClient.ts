@@ -137,6 +137,9 @@ export abstract class BaseSubstrateClient<
     preloadMetadata: Metadata | undefined,
     runtimeVersion: SubstrateRuntimeVersion | undefined = this._runtimeVersion,
   ) {
+    const initialRuntimeVersion = this._runtimeVersion;
+    const initialGenesisHash = this._genesisHash;
+
     let metadata: Metadata | undefined = preloadMetadata;
 
     let shouldUpdateCache = !!metadata;
@@ -174,6 +177,14 @@ export abstract class BaseSubstrateClient<
 
     if (!metadata) {
       throw new Error('Cannot load metadata');
+    }
+
+    // Do not overwrite metadata/registry if the client was disconnected or superseded while awaiting cache/RPC
+    if (
+      this._runtimeVersion !== initialRuntimeVersion ||
+      (initialGenesisHash && this._genesisHash !== initialGenesisHash)
+    ) {
+      return;
     }
 
     await this.setMetadata(metadata);
