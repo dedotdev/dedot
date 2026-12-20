@@ -152,7 +152,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
+  protected override async doInitialize(): Promise<boolean | void> {
     const shouldInitialize = !this._genesisHash;
 
     if (shouldInitialize) {
@@ -174,36 +174,47 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
       // Set up ChainHead with Archive fallback only if Archive is supported
       if (await archive.supported()) {
+        if (!this._chainHead) return false;
         this._archive = archive;
         this._chainHead.withArchive(archive);
       }
 
-      this._txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
+      const txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
+      if (!this._chainHead) return false;
+
+      this._txBroadcaster = txBroadcaster;
       this._blockExplorer = new V2BlockExplorer(this);
     } else {
       // Reconnected, possibly to a different node: what it supports can differ (e.g: an
       // endpoint without archive_*), so look again instead of relying on the previous node
       await this.#refreshSupportedMethods();
+      if (!this._genesisHash) return false;
     }
 
     // Fetching node information
-    let [_, genesisHash] = await Promise.all([
-      this.chainHead.follow(true),
-      shouldInitialize ? this.chainSpec.genesisHash().catch(() => undefined) : Promise.resolve(this._genesisHash),
-    ]);
+    if (shouldInitialize) {
+      let [_, genesisHash] = await Promise.all([
+        this.chainHead.follow(true),
+        this.chainSpec.genesisHash().catch(() => undefined),
+      ]);
+      if (!this._chainHead) return false;
 
-    this._genesisHash = genesisHash || (await this.#getGenesisHashFallback());
+      const resolvedGenesisHash = genesisHash || (await this.#getGenesisHashFallback());
+      if (!this._chainHead) return false;
+
+      this._genesisHash = resolvedGenesisHash;
+    } else {
+      await this.chainHead.follow(true);
+      if (!this._genesisHash) return false;
+    }
 
     const newBestRuntime = await this.chainHead.bestRuntimeVersion();
+    if (!this._genesisHash) return false;
+
     if (!this._runtimeVersion || newBestRuntime.specVersion !== this._runtimeVersion.specVersion) {
       const prevRuntimeVersion = this._runtimeVersion;
-      let metadata;
-      if (await this.shouldPreloadMetadata()) {
-        metadata = await this.fetchMetadata(undefined, newBestRuntime);
-      }
-
-      await this.setupMetadata(metadata, newBestRuntime);
-      if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return;
+      await this.setupMetadata(undefined, newBestRuntime);
+      if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return false;
 
       this._runtimeVersion = newBestRuntime;
       this.doneRuntimeUpgrade();

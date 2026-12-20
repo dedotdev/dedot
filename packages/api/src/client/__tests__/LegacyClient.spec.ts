@@ -1240,6 +1240,10 @@ describe('LegacyClient', () => {
           expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
 
           // A second reconnect while the first fetchMetadata is stalled must still see the specVersion change
+          let readyCount = 0;
+          api.on('ready', () => {
+            readyCount += 1;
+          });
           const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
           provider.setStatus('disconnected');
           provider.setStatus('connected');
@@ -1250,6 +1254,7 @@ describe('LegacyClient', () => {
 
           firstMetaGate.resolve('0x');
           await waitFor(20);
+          expect(readyCount).toBe(1);
           expect(unhandled).toEqual([]);
         });
 

@@ -1,6 +1,7 @@
 import { SubstrateRuntimeVersion } from '@dedot/api';
 import { fakeSigner } from '@dedot/api/extrinsic/submittable/fakeSigner';
 import { $RuntimeVersion, type RuntimeVersion, unwrapOpaqueMetadata } from '@dedot/codecs';
+import { westendMetadataV16 } from '@dedot/codecs/metadata/__tests__/shared.js';
 import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { WsProvider } from '@dedot/providers';
 import type { AnyShape } from '@dedot/shape';
@@ -35,6 +36,7 @@ import MockProvider from './MockProvider.js';
 
 const prefixedMetadataV15 = staticSubstrateV15;
 const rawMetadataV15 = unwrapOpaqueMetadata(staticSubstrateV15);
+const prefixedMetadataV16 = u8aToHex($.Option($.uint8Array).tryEncode(hexToU8a(westendMetadataV16)));
 
 describe(
   'V2Client',
@@ -1489,7 +1491,7 @@ describe(
                 keys: async () => Array.from(store.keys()),
               };
 
-              // Populate local cache with v1 metadata so shouldPreloadMetadata() returns false on reconnect
+              // Populate local cache with v1 metadata; reconnect must miss on v2 and fetch from chain
               const originalRuntime = api.runtimeVersion;
               (api as any)._options.cacheMetadata = true;
               (api as any)._options.cacheStorage = cacheStorage;
@@ -1552,6 +1554,149 @@ describe(
               expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
               expect(store.has(`RAW_META/${api.genesisHash}/${originalRuntime.specVersion + 1}`)).toBe(true);
               expect(unhandled).toEqual([]);
+            });
+
+            it('should not overwrite metadata or emit spurious ready when a stalled reconnect (cacheMetadata: false) resolves after a newer reconnect', async () => {
+              api.chainHead.clearCache();
+              const originalRuntime = api.runtimeVersion;
+              const v2Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 1 };
+              const v3Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 2 };
+
+              let bestRuntimeCalls = 0;
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockImplementation(async () => {
+                bestRuntimeCalls += 1;
+                return (bestRuntimeCalls === 1 ? v2Runtime : v3Runtime) as any;
+              });
+
+              let counter = 1;
+              let metadataVersionCalls = 0;
+              let firstVersionOpId: string | undefined;
+
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    metadataVersionCalls += 1;
+                    if (metadataVersionCalls === 1) {
+                      // Stall reconnect #1 (v2) before it fetches V15 metadata
+                      firstVersionOpId = opId;
+                    } else {
+                      // Reconnect #2 (v3) advertises V16 metadata
+                      simulator.notify({
+                        operationId: opId,
+                        event: 'operationCallDone',
+                        output: '0x0410000000',
+                      } as OperationCallDone);
+                    }
+                  } else if (fnName === 'Metadata_metadata_at_version') {
+                    // Return V16 for version 16 (0x10000000), V15 for version 15 (0x0f000000)
+                    const requestedVersion = params[3];
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: requestedVersion === '0x10000000' ? prefixedMetadataV16 : prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              // Reconnect #1 stalls fetching v2 metadata (cacheMetadata is false by default)
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await vi.waitFor(() => expect(firstVersionOpId).toBeDefined());
+
+              let readyCount = 0;
+              api.on('ready', () => {
+                readyCount += 1;
+              });
+              const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+
+              // Reconnect #2 advances client to v3 with V16 metadata
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await ready;
+
+              expect(api.runtimeVersion.specVersion).toBe(v3Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(readyCount).toBe(1);
+
+              // Now let stalled reconnect #1 complete its V15 metadata fetch
+              simulator.notify({
+                operationId: firstVersionOpId!,
+                event: 'operationCallDone',
+                output: '0x040f000000',
+              } as OperationCallDone);
+
+              await waitFor(30);
+
+              // Stale reconnect #1 must NOT overwrite V16 metadata or emit a spurious 'ready'
+              expect(api.runtimeVersion.specVersion).toBe(v3Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(readyCount).toBe(1);
+              expect(unhandled).toEqual([]);
+            });
+
+            it('should not emit ready or repopulate metadata when disconnect() runs during initial setupMetadata', async () => {
+              const initProvider = new MockProvider();
+              const initSimulator = newChainHeadSimulator({ provider: initProvider });
+              initSimulator.notify(initSimulator.initializedEvent);
+              initSimulator.notify(initSimulator.nextNewBlock());
+              initSimulator.notify(initSimulator.nextNewBlock());
+
+              const cacheGetStarted = deferred<void>();
+              const cacheGetGate = deferred<string | null>();
+              const cacheStorage = {
+                get: async () => {
+                  cacheGetStarted.resolve();
+                  return cacheGetGate.promise;
+                },
+                set: async (_k: string, v: string) => v,
+                remove: async () => {},
+                clear: async () => {},
+                length: async () => 1,
+                keys: async () => ['RAW_META/0x00/1'],
+              };
+
+              const client = new V2Client({
+                provider: initProvider,
+                cacheMetadata: true,
+                cacheStorage,
+              });
+              const fetchMetadataSpy = vi.spyOn(client as any, 'fetchMetadata');
+
+              let readyCount = 0;
+              client.on('ready', () => {
+                readyCount += 1;
+              });
+
+              const connectPromise = client.connect();
+              await cacheGetStarted.promise;
+
+              // Disconnect while initial setupMetadata is awaiting cache I/O
+              await client.disconnect();
+
+              // Re-attach listener to detect any post-disconnect 'ready' emission
+              client.on('ready', () => {
+                readyCount += 1;
+              });
+
+              cacheGetGate.resolve(rawMetadataV15);
+              await waitFor(30);
+
+              expect(readyCount).toBe(0);
+              expect(fetchMetadataSpy).not.toHaveBeenCalled();
+              expect((client as any)._metadata).toBeUndefined();
+              expect((client as any)._runtimeVersion).toBeUndefined();
+              expect((client as any)._genesisHash).toBeUndefined();
+              expect(unhandled).toEqual([]);
+              // connectPromise stays pending after disconnect (caller cancelled via disconnect); avoid unused warning
+              expect(connectPromise).toBeInstanceOf(Promise);
             });
           });
         });

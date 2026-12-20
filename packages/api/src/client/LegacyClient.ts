@@ -107,7 +107,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
+  protected override async doInitialize(): Promise<boolean | void> {
     // Determine if this is the first initialization
     const shouldInitialize = !this._genesisHash;
 
@@ -123,6 +123,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
       this._runtimeVersion = runtimeVersion;
 
       await this.setupMetadata(metadata);
+      if (this._runtimeVersion !== runtimeVersion || !this._genesisHash) return false;
 
       // Initialize block explorer
       this._blockExplorer = new LegacyBlockExplorer(this);
@@ -132,12 +133,13 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     } else {
       // Reconnect: Only fetch runtime version to check for changes
       const newRuntimeVersion = await this.#getRuntimeVersion();
+      if (!this._genesisHash) return false;
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
         const prevRuntimeVersion = this._runtimeVersion;
         await this.setupMetadata(undefined, newRuntimeVersion);
-        if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return;
+        if (this._runtimeVersion !== prevRuntimeVersion || !this._genesisHash) return false;
 
         this._runtimeVersion = newRuntimeVersion;
         this.doneRuntimeUpgrade();

@@ -139,6 +139,9 @@ export abstract class BaseSubstrateClient<
   ) {
     const initialRuntimeVersion = this._runtimeVersion;
     const initialGenesisHash = this._genesisHash;
+    const isStale = () =>
+      this._runtimeVersion !== initialRuntimeVersion ||
+      Boolean(initialGenesisHash && this._genesisHash !== initialGenesisHash);
 
     let metadata: Metadata | undefined = preloadMetadata;
 
@@ -149,25 +152,23 @@ export abstract class BaseSubstrateClient<
     }
 
     const metadataKey = this.getMetadataKey(runtimeVersion);
-    try {
-      if (this._localCache && this._options.cacheMetadata) {
-        if (!metadata) {
-          try {
-            const cachedRawMetadata = await this._localCache.get(metadataKey);
-            if (cachedRawMetadata) {
-              metadata = $Metadata.tryDecode(cachedRawMetadata);
-            }
-          } catch (e) {
-            console.error('Cannot decode raw metadata, try fetching fresh metadata from chain.', e);
-          }
+    if (this._localCache && this._options.cacheMetadata && !metadata) {
+      try {
+        const cachedRawMetadata = await this._localCache.get(metadataKey);
+        if (cachedRawMetadata) {
+          metadata = $Metadata.tryDecode(cachedRawMetadata);
         }
+      } catch (e) {
+        console.error('Cannot decode raw metadata, try fetching fresh metadata from chain.', e);
       }
-    } finally {
-      if (!metadata) {
-        metadata = await this.fetchMetadata(undefined, runtimeVersion);
+    }
 
-        if (this._options.cacheMetadata) shouldUpdateCache = true;
-      }
+    if (!metadata) {
+      if (isStale()) return;
+
+      metadata = await this.fetchMetadata(undefined, runtimeVersion);
+
+      if (this._options.cacheMetadata) shouldUpdateCache = true;
     }
 
     if (shouldUpdateCache && this._localCache) {
@@ -180,10 +181,7 @@ export abstract class BaseSubstrateClient<
     }
 
     // Do not overwrite metadata/registry if the client was disconnected or superseded while awaiting cache/RPC
-    if (
-      this._runtimeVersion !== initialRuntimeVersion ||
-      (initialGenesisHash && this._genesisHash !== initialGenesisHash)
-    ) {
+    if (isStale()) {
       return;
     }
 
@@ -417,7 +415,8 @@ export abstract class BaseSubstrateClient<
     const prevRuntimeVersion = this._runtimeVersion;
 
     try {
-      await this.initialize();
+      const ready = await this.initialize();
+      if (ready === false) return;
 
       this.#initialized = true;
       this.#initFailures = 0;
@@ -517,15 +516,16 @@ export abstract class BaseSubstrateClient<
 
   protected onDisconnected = async () => {};
 
-  protected async initialize() {
+  protected async initialize(): Promise<boolean> {
     await this.initializeLocalCache();
-    await this.doInitialize();
+    if ((await this.doInitialize()) === false) return false;
 
     // @ts-ignore
     this.emit('ready');
+    return true;
   }
 
-  protected async doInitialize() {
+  protected async doInitialize(): Promise<boolean | void> {
     throw new Error('Unimplemented!');
   }
 

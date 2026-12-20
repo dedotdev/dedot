@@ -581,5 +581,63 @@ describe('BaseSubstrateClient', () => {
       expect((client as any)._metadata).toBe(v3Meta);
       expect(client.runtimeVersion.specVersion).toBe(3);
     });
+
+    it('does not emit ready, mark initialized, or reset init failures when doInitialize returns false', async () => {
+      const provider = new MockWsProvider();
+      vi.spyOn(provider, 'disconnect').mockResolvedValue(undefined);
+      const client = new MockBaseSubstrateClient(provider);
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      let readyCount = 0;
+      client.on('ready', () => {
+        readyCount += 1;
+      });
+
+      // 1. Aborted initial connect (doInitialize returns false) must not emit 'ready' or set #initialized = true
+      vi.spyOn(client as any, 'doInitialize').mockResolvedValueOnce(false);
+      await (client as any).onConnected('ws://127.0.0.1:1');
+      expect(readyCount).toBe(0);
+
+      // Verify #initialized is still false: a subsequent init failure runs cleanUp() in resetAfterInitFailure()
+      (client as any)._genesisHash = '0x00';
+      const cleanUpSpy = vi.spyOn(client as any, 'cleanUp');
+      vi.spyOn(client as any, 'doInitialize').mockRejectedValueOnce(new Error('init failed'));
+      await (client as any).onConnected('ws://127.0.0.1:1');
+      expect(cleanUpSpy).toHaveBeenCalledTimes(1);
+
+      // 2. After the client becomes initialized, a superseded reconnect returning false must not
+      // emit 'ready' or clear #initFailures
+      const limitedProvider = new MockWsProvider();
+      vi.spyOn(limitedProvider, 'disconnect').mockResolvedValue(undefined);
+      // Allow only 1 consecutive init failure before giving up
+      vi.spyOn(limitedProvider, 'maxRetryAttempts', 'get').mockReturnValue(1);
+      const initializedClient = new MockBaseSubstrateClient(limitedProvider);
+      await initializedClient.connect();
+
+      let postInitReadyCount = 0;
+      let initErrors = 0;
+      initializedClient.on('ready', () => {
+        postInitReadyCount += 1;
+      });
+      initializedClient.on('initError' as any, () => {
+        initErrors += 1;
+      });
+
+      // Failure #1 increments #initFailures to 1 (<= maxRetryAttempts, so it switches endpoint)
+      vi.spyOn(initializedClient as any, 'doInitialize').mockRejectedValueOnce(new Error('fail 1'));
+      await (initializedClient as any).onConnected('ws://127.0.0.1:1');
+      expect(initErrors).toBe(0);
+
+      // Superseded reconnect bails out with false: must NOT emit 'ready' or reset #initFailures
+      vi.spyOn(initializedClient as any, 'doInitialize').mockResolvedValueOnce(false);
+      await (initializedClient as any).onConnected('ws://127.0.0.1:1');
+      expect(postInitReadyCount).toBe(0);
+
+      // Failure #2 brings #initFailures to 2 (> maxRetryAttempts=1), so it must give up and emit initError
+      vi.spyOn(initializedClient as any, 'doInitialize').mockRejectedValueOnce(new Error('fail 2'));
+      await (initializedClient as any).onConnected('ws://127.0.0.1:2');
+      expect(initErrors).toBe(1);
+    });
   });
 });
