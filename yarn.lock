@@ -394,7 +394,7 @@ __metadata:
     "@dedot/utils": "npm:^1.4.1"
     "@polkadot/x-ws": "npm:^14.0.1"
     mock-socket: "npm:^9.3.1"
-    smoldot: "npm:^3.1.1"
+    smoldot: "npm:^3.10.1"
   languageName: unknown
   linkType: soft
 
@@ -421,7 +421,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@dedot/smoldot@workspace:packages/smoldot"
   dependencies:
-    smoldot: "npm:^3.1.1"
+    smoldot: "npm:^3.10.1"
   languageName: unknown
   linkType: soft
 
@@ -3569,7 +3569,7 @@ __metadata:
     "@dedot/smoldot": "npm:^1.4.1"
     "@dedot/types": "npm:^1.4.1"
     "@dedot/utils": "npm:^1.4.1"
-    smoldot: "npm:^3.1.1"
+    smoldot: "npm:^3.10.1"
   bin:
     dedot: ./bin/dedot.mjs
     djs: ./bin/dedot.mjs
@@ -8162,12 +8162,12 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"smoldot@npm:^3.1.1":
-  version: 3.9.0
-  resolution: "smoldot@npm:3.9.0"
+"smoldot@npm:^3.10.1":
+  version: 3.10.1
+  resolution: "smoldot@npm:3.10.1"
   dependencies:
     ws: "npm:^8.8.1"
-  checksum: 10c0/bcc31503c3a8f6a42650b7b0b93badae2f431b51289f4b5346a8e64217b566f4d889eaba2ee4fa2472c42bb5f03e66f4b81839ebbdbfa3e607b6bf7922fd3d0e
+  checksum: 10c0/b32ed81bd0de88345045fc51b8f1407cde698132564f5dbb17b1cf4ce4ef8495d84ac784a6364344525686f68d4523eced2da9ceac433bb6517a2a253ca579c5
   languageName: node
   linkType: hard
 

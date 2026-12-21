@@ -32,7 +32,7 @@
     "@dedot/smoldot": "^1.4.1",
     "@dedot/types": "^1.4.1",
     "@dedot/utils": "^1.4.1",
-    "smoldot": "^3.1.1"
+    "smoldot": "^3.10.1"
   },
   "exports": {
     ".": {
