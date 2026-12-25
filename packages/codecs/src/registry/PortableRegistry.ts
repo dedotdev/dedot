@@ -106,7 +106,7 @@ export class PortableRegistry<KnownTypes extends GenericChainKnownTypes = Generi
         tagKey: 'pallet',
         valueKey: 'palletEvent',
       };
-    } else if (typeId === callTypeId) {
+    } else if (this.isRuntimeCallType(typeId)) {
       return {
         tagKey: 'pallet',
         valueKey: 'palletCall',
@@ -135,6 +135,44 @@ export class PortableRegistry<KnownTypes extends GenericChainKnownTypes = Generi
       tagKey: 'type',
       valueKey: 'value',
     };
+  }
+
+  /**
+   * Check if a type is the outer `RuntimeCall` enum of the runtime
+   *
+   * The metadata can list `RuntimeCall` more than once under different type ids.
+   * E.g: `Box<CachedCall<RuntimeCall>>` call params get their own copy since polkadot-sdk stable2612.
+   * Copies have the same path & members as the type at `callTypeId`, so we compare those as well.
+   *
+   * @param typeId
+   */
+  isRuntimeCallType(typeId: TypeId): boolean {
+    const { callTypeId } = this.metadata.extrinsic;
+    if (typeId === callTypeId) return true;
+
+    const type = this.types[typeId];
+    const callType = this.types[callTypeId];
+
+    if (!type || !callType || callType.path.length === 0) return false;
+    if (type.path.join('::') !== callType.path.join('::')) return false;
+    if (type.typeDef.type !== 'Enum' || callType.typeDef.type !== 'Enum') return false;
+
+    const members = type.typeDef.value.members;
+    const callMembers = callType.typeDef.value.members;
+
+    return (
+      members.length === callMembers.length &&
+      members.every(({ name, index, fields }, i) => {
+        const callMember = callMembers[i];
+
+        return (
+          name === callMember.name &&
+          index === callMember.index &&
+          fields.length === callMember.fields.length &&
+          fields.every((field, j) => field.typeId === callMember.fields[j].typeId)
+        );
+      })
+    );
   }
 
   getFieldTypeIdsFromEnum(typeId: TypeId): number[] {

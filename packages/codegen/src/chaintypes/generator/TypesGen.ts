@@ -58,7 +58,7 @@ export class TypesGen extends BaseTypesGen {
     const { callTypeId } = this.metadata.extrinsic;
     const palletCallTypeIds = this.registry.getFieldTypeIdsFromEnum(callTypeId);
 
-    return callTypeId === id || palletCallTypeIds.includes(id);
+    return this.registry.isRuntimeCallType(id) || palletCallTypeIds.includes(id);
   }
 
   override getEnumOptions(typeId: TypeId): EnumOptions {
