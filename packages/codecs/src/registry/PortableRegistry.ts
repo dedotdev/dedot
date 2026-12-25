@@ -140,9 +140,19 @@ export class PortableRegistry<KnownTypes extends GenericChainKnownTypes = Generi
   /**
    * Check if a type is the outer `RuntimeCall` enum of the runtime
    *
-   * The metadata can list `RuntimeCall` more than once under different type ids.
-   * E.g: `Box<CachedCall<RuntimeCall>>` call params get their own copy since polkadot-sdk stable2612.
-   * Copies have the same path & members as the type at `callTypeId`, so we compare those as well.
+   * We use custom labels for calls (`{ pallet, palletCall }` instead of `{ type, value }`),
+   * so we have to know which types are calls. Comparing with `callTypeId` alone is not enough,
+   * the metadata can list `RuntimeCall` more than once under different type ids.
+   *
+   * E.g: since polkadot-sdk stable2612, nested call params are `Box<CachedCall<RuntimeCall>>`.
+   * `CachedCall` describes itself as a `RuntimeCall` but gets its own type id,
+   * so on Kusama 2.8.0 `RuntimeCall` is both type 8 (`callTypeId`) & type 140 (`dispatch_as`, `proxy`, ...).
+   *
+   * A copy is generated from the same Rust type, so it has the same path & the same members.
+   * We check both since the path alone is not unique, different types can share the same path
+   * (e.g: Kusama Asset Hub has 3 different `pallet_assets::pallet::Call` types, one per pallet instance).
+   *
+   * If a type is not matched here, it's treated as a plain enum & keeps the `{ type, value }` labels.
    *
    * @param typeId
    */
@@ -150,13 +160,18 @@ export class PortableRegistry<KnownTypes extends GenericChainKnownTypes = Generi
     const { callTypeId } = this.metadata.extrinsic;
     if (typeId === callTypeId) return true;
 
+    // Not using `findType` here since it throws on unknown type ids
     const type = this.types[typeId];
     const callType = this.types[callTypeId];
+    if (!type || !callType) return false;
 
-    if (!type || !callType || callType.path.length === 0) return false;
+    // Types like tuples or primitives have an empty path, an empty path should never be a match
+    if (callType.path.length === 0) return false;
     if (type.path.join('::') !== callType.path.join('::')) return false;
+
     if (type.typeDef.type !== 'Enum' || callType.typeDef.type !== 'Enum') return false;
 
+    // One member per pallet, e.g: { name: 'System', index: 0, fields: [{ typeId: <frame_system Call> }] }
     const members = type.typeDef.value.members;
     const callMembers = callType.typeDef.value.members;
 
@@ -166,8 +181,10 @@ export class PortableRegistry<KnownTypes extends GenericChainKnownTypes = Generi
         const callMember = callMembers[i];
 
         return (
-          name === callMember.name &&
-          index === callMember.index &&
+          name === callMember.name && // pallet name
+          index === callMember.index && // pallet index, the first byte of an encoded call
+          // Only the outer enum is duplicated, both copies point to the same pallet call types.
+          // So comparing type ids is enough, no need to compare the nested types recursively
           fields.length === callMember.fields.length &&
           fields.every((field, j) => field.typeId === callMember.fields[j].typeId)
         );
