@@ -1,4 +1,5 @@
 import * as $ from '@dedot/shape';
+import { assert } from '@dedot/utils';
 import * as util from 'util';
 import { beforeEach, describe, expect, it } from 'vitest';
 import kusamaMetadataV14 from '../../extrinsic/__tests__/kusama-hex.js';
@@ -91,6 +92,72 @@ describe('PortableRegistry', () => {
       it('should return undefined for a non-existent error index within a pallet', () => {
         const moduleError = { index: 10, error: '0x99' as const };
         expect(registry.findErrorMeta(moduleError)).toBeUndefined();
+      });
+    });
+
+    // Since polkadot-sdk stable2612, `Box<CachedCall<RuntimeCall>>` call params point to
+    // a second copy of `RuntimeCall` which has its own type id in the metadata
+    describe('duplicated RuntimeCall', () => {
+      const RAW_ORIGIN_ROOT = { type: 'System', value: { type: 'Root' } };
+      const remark = { pallet: 'System', palletCall: { name: 'Remark', params: { remark: '0x00' } } };
+      const dispatchAs = {
+        pallet: 'Utility',
+        palletCall: { name: 'DispatchAs', params: { asOrigin: RAW_ORIGIN_ROOT, call: remark } },
+      };
+
+      const duplicateRuntimeCall = () => {
+        const latest = $Metadata.tryDecode(rawMetadata).latest;
+        const { callTypeId } = latest.extrinsic;
+        const duplicatedId = latest.types.length;
+        const duplicated = { ...structuredClone(latest.types[callTypeId]), id: duplicatedId };
+        latest.types.push(duplicated);
+
+        const utilityCalls = latest.types[latest.pallets.find((p) => p.name === 'Utility')!.calls!.typeId].typeDef;
+        assert(utilityCalls.type === 'Enum');
+        const callField = utilityCalls.value.members
+          .find((m) => m.name === 'dispatch_as')!
+          .fields.find((f) => f.name === 'call')!;
+        expect(callField.typeId).toEqual(callTypeId);
+        callField.typeId = duplicatedId;
+
+        return { latest, callTypeId, duplicated };
+      };
+
+      it('should use the same enum options for all copies', () => {
+        const { latest, callTypeId, duplicated } = duplicateRuntimeCall();
+        const newRegistry = new PortableRegistry(latest);
+
+        expect(newRegistry.isRuntimeCallType(callTypeId)).toBe(true);
+        expect(newRegistry.isRuntimeCallType(duplicated.id)).toBe(true);
+        expect(newRegistry.getEnumOptions(duplicated.id)).toEqual({ tagKey: 'pallet', valueKey: 'palletCall' });
+      });
+
+      it('should encode & decode nested calls the same way as without the copy', () => {
+        const { latest, callTypeId } = duplicateRuntimeCall();
+        const $NewCall = new PortableRegistry(latest).findCodec<any>(callTypeId);
+        const $Call = registry.findCodec<any>(callTypeId);
+
+        const encoded = $NewCall.tryEncode(dispatchAs);
+        expect(encoded).toEqual($Call.tryEncode(dispatchAs));
+        expect($NewCall.tryDecode(encoded)).toEqual($Call.tryDecode(encoded));
+        expect($NewCall.tryDecode(encoded).palletCall.params.call).toEqual(remark);
+      });
+
+      it('should not match an enum with the same path but different members', () => {
+        const { latest, duplicated } = duplicateRuntimeCall();
+        assert(duplicated.typeDef.type === 'Enum');
+        duplicated.typeDef.value.members.pop();
+
+        const newRegistry = new PortableRegistry(latest);
+        expect(newRegistry.isRuntimeCallType(duplicated.id)).toBe(false);
+        expect(newRegistry.getEnumOptions(duplicated.id)).toEqual({ tagKey: 'type', valueKey: 'value' });
+      });
+
+      it('should not match other types', () => {
+        const { eventEnumTypeId } = metadata.latest.outerEnums;
+        expect(registry.isRuntimeCallType(eventEnumTypeId)).toBe(false);
+        expect(registry.isRuntimeCallType(1)).toBe(false);
+        expect(registry.isRuntimeCallType(1_000_000)).toBe(false);
       });
     });
   });
