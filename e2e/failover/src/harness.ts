@@ -169,9 +169,12 @@ export async function expectNoLeftovers(
   const settled = (p: FaultProxy) => (allowStuckHandshakes ? p.activeConnections === 0 : p.openSockets === 0);
   await waitUntil(() => list.every(settled), 5_000, 'all proxy sockets closed');
 
-  const before = list.map((p) => p.stats.tcpConnections);
+  // Check WebSocket upgrade attempts rather than raw TCP connects: when a CONNECTING handshake is
+  // aborted on Node 22.24+ (undici 6.29.2+), undici's pool opens a 0-byte replacement idle TCP
+  // socket ~2ms later without sending an upgrade request. Any real reconnect attempt sends an upgrade.
+  const before = list.map((p) => p.stats.upgrades);
   await sleep(watchMs);
-  const after = list.map((p) => p.stats.tcpConnections);
+  const after = list.map((p) => p.stats.upgrades);
 
   if (after.some((n, i) => n !== before[i])) {
     throw new Error(`Connection attempts after disconnect(): ${before.join(',')} -> ${after.join(',')}`);

@@ -16,14 +16,7 @@ import {
 import { SubmittableExtrinsic } from '../extrinsic/submittable/SubmittableExtrinsic.js';
 import { newProxyChain } from '../proxychain.js';
 import { BaseStorageQuery, LegacyStorageQuery } from '../storage/index.js';
-import type {
-  ApiOptions,
-  BlockExplorer,
-  BlockInfo,
-  IChainSpec,
-  ISubstrateClientAt,
-  SubstrateRuntimeVersion,
-} from '../types.js';
+import type { ApiOptions, BlockExplorer, IChainSpec, ISubstrateClientAt, SubstrateRuntimeVersion } from '../types.js';
 import { BaseSubstrateClient, ensurePresence } from './BaseSubstrateClient.js';
 import { LegacyBlockExplorer } from './explorer/index.js';
 import { detectHasherFromHeader, detectHasherFromMetadata } from './utils.js';
@@ -72,10 +65,6 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   extends BaseSubstrateClient<ChainApi>
 {
   #runtimeSubscriptionUnsub?: () => void;
-  // A best block announced a runtime upgrade that has not been checked successfully yet
-  #runtimeUpgradePending: boolean = false;
-  // Checks run one at a time, so a slow check at an older block cannot override a newer runtime
-  #checkingRuntimeUpgrade: boolean = false;
   #healthTimer?: ReturnType<typeof setInterval>;
   #hasher?: HashFn;
   protected _blockExplorer?: BlockExplorer;
@@ -112,13 +101,13 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   }
 
   protected override async beforeDisconnect() {
-    await this.#unsubscribeUpdates();
+    this.#unsubscribeUpdates();
   }
 
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
+  protected override async doInitialize(superseded: () => boolean) {
     // Determine if this is the first initialization
     const shouldInitialize = !this._genesisHash;
 
@@ -129,11 +118,10 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
         this.#getRuntimeVersion(),
         (await this.shouldPreloadMetadata()) ? this.fetchMetadata() : Promise.resolve(undefined),
       ]);
+      if (superseded()) return;
 
       this._genesisHash = genesisHash;
-      this._runtimeVersion = runtimeVersion;
-
-      await this.setupMetadata(metadata);
+      if (!(await this.setupMetadata(metadata, runtimeVersion, superseded))) return;
 
       // Initialize block explorer
       this._blockExplorer = new LegacyBlockExplorer(this);
@@ -146,111 +134,80 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
-        this._runtimeVersion = newRuntimeVersion;
-
-        const metadata = await this.fetchMetadata();
-
-        await this.setupMetadata(metadata);
+        await this.setupMetadata(undefined, newRuntimeVersion, superseded);
       }
     }
   }
 
   protected override cleanUp() {
     super.cleanUp();
-    this.#healthTimer = undefined;
-    this.#runtimeSubscriptionUnsub = undefined;
+    this.#unsubscribeUpdates();
     this._blockExplorer = undefined;
   }
 
   #subscribeRuntimeUpgrades() {
     if (this.#runtimeSubscriptionUnsub) return;
 
-    this.#runtimeSubscriptionUnsub = this.block.best(async (block) => {
+    // Scoped to this subscription so disconnect/reconnect starts fresh with no stale state
+    let pending = false;
+    let checking = false;
+    let done = false;
+
+    const unsub = this.block.best(async (block) => {
+      if (done) return;
+
       // Only the block that enacts a runtime upgrade carries the digest, so a failed check
       // stays pending and runs again on the next best blocks, which run the new runtime too
-      if (block.runtimeUpgraded) this.#runtimeUpgradePending = true;
-      if (!this.#runtimeUpgradePending || this.#checkingRuntimeUpgrade) return;
+      if (block.runtimeUpgraded) pending = true;
+      if (!pending || checking) return;
 
-      this.#runtimeUpgradePending = false;
-      this.#checkingRuntimeUpgrade = true;
+      pending = false;
+      checking = true;
 
       try {
-        await this.#checkRuntimeUpgrade(block);
+        const runtimeVersion = await this.#getRuntimeVersion(block.hash);
+        if (done) return;
+
+        await this.applyRuntimeUpgrade(runtimeVersion, block, block.hash);
       } catch (e) {
-        this.#runtimeUpgradePending = true;
-        console.warn(
-          `Failed to check runtime upgrade at block #${block.number}, retrying on the next best block...`,
-          e,
-        );
+        if (!done) {
+          pending = true;
+          console.warn(
+            `Failed to check runtime upgrade at block #${block.number}, retrying on the next best block...`,
+            e,
+          );
+        }
       } finally {
-        this.#checkingRuntimeUpgrade = false;
+        checking = false;
       }
     });
-  }
 
-  async #checkRuntimeUpgrade(block: BlockInfo) {
-    const { hash } = block;
-
-    // Fetch the runtime version at this block
-    const runtimeVersion: SubstrateRuntimeVersion = await this.#getRuntimeVersion(hash);
-
-    // Check if the spec version has actually changed
-    if (runtimeVersion.specVersion === this.runtimeVersion?.specVersion) {
-      // If a previous attempt failed after starting the upgrade and the new runtime got applied
-      // meanwhile (e.g: on reconnection), release the callers of `getRuntimeVersion()` waiting for it
-      this.doneRuntimeUpgrade();
-      return;
-    }
-
-    // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
-    if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
-
-    const prevRuntimeVersion = this._runtimeVersion;
-    this._runtimeVersion = runtimeVersion;
-
-    try {
-      const newMetadata = await this.fetchMetadata(hash, this._runtimeVersion);
-      await this.setupMetadata(newMetadata);
-    } catch (e) {
-      // Roll back so the next attempt detects the change again
-      this._runtimeVersion = prevRuntimeVersion;
-      throw e;
-    }
-
-    this.emit('runtimeUpgraded', this._runtimeVersion, block);
-
-    this.doneRuntimeUpgrade();
+    this.#runtimeSubscriptionUnsub = () => {
+      done = true;
+      // Avoid sending `chain_unsubscribeNewHeads` on an already-disconnected provider during cleanUp()
+      if (this.status === 'connected') unsub();
+    };
   }
 
   async #getRuntimeVersion(at?: BlockHash): Promise<SubstrateRuntimeVersion> {
     return this.toSubstrateRuntimeVersion(await this.rpc.state_getRuntimeVersion(at));
   }
 
-  protected override async setMetadata(metadata: Metadata) {
-    this._metadata = metadata;
-
+  protected override async detectHasher(metadata: Metadata): Promise<HashFn | undefined> {
     // Detect hasher if not provided by user
     // Here we assume that hasher method of a chain is less likely to be changed via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (!this.#hasher && !this.options.hasher) {
-      // Try metadata first
-      this.#hasher = detectHasherFromMetadata(metadata);
+    return this.options.hasher ?? (this.#hasher ??= detectHasherFromMetadata(metadata) ?? (await this.#hasherFromHeader()));
+  }
 
-      // Fallback to block header detection
-      if (!this.#hasher) {
-        try {
-          const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
-          const header: Header = await this.rpc.chain_getHeader(hash);
-          if (header) {
-            this.#hasher = detectHasherFromHeader(header, hash);
-          }
-        } catch {
-          // Ignore errors in fallback detection
-        }
-      }
+  async #hasherFromHeader(): Promise<HashFn | undefined> {
+    try {
+      const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
+      const header: Header = await this.rpc.chain_getHeader(hash);
+      if (header) return detectHasherFromHeader(header, hash);
+    } catch {
+      // Ignore errors in fallback detection
     }
-
-    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, this.#hasher || this.options.hasher);
   }
 
   #subscribeHealth() {
@@ -270,7 +227,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     this.#healthTimer = undefined;
   }
 
-  async #unsubscribeRuntimeUpdates() {
+  #unsubscribeRuntimeUpdates() {
     if (!this.#runtimeSubscriptionUnsub) {
       return;
     }
@@ -300,8 +257,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     this.#subscribeStalingDetection();
   }
 
-  async #unsubscribeUpdates() {
-    await this.#unsubscribeRuntimeUpdates();
+  #unsubscribeUpdates() {
+    this.#unsubscribeRuntimeUpdates();
     this.#unsubscribeHealth();
   }
 
@@ -361,8 +318,8 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   }
 
   // For internal use with caution
-  protected override callAt(hash?: BlockHash): ChainApi['call'] {
-    return newProxyChain({ executor: new RuntimeApiExecutor(this, hash) }) as ChainApi['call'];
+  protected override callAt(hash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
+    return newProxyChain({ executor: new RuntimeApiExecutor(this, hash, runtimeVersion) }) as ChainApi['call'];
   }
 
   get view(): ChainApi['view'] {

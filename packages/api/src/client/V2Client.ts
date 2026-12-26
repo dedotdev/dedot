@@ -152,11 +152,12 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
+  protected override async doInitialize(superseded: () => boolean) {
     const shouldInitialize = !this._genesisHash;
 
     if (shouldInitialize) {
       const rpcMethods: string[] = (await this.rpc.rpc_methods()).methods;
+      if (superseded()) return;
 
       if (!rpcMethods.some((m) => m.startsWith('chainHead_'))) {
         throw new JsonRpcV2NotSupportedError(
@@ -189,21 +190,17 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     // Fetching node information
     let [_, genesisHash] = await Promise.all([
       this.chainHead.follow(true),
-      shouldInitialize ? this.chainSpec.genesisHash().catch(() => undefined) : Promise.resolve(this._genesisHash),
+      shouldInitialize ? this.chainSpec.genesisHash().catch(() => undefined) : this._genesisHash,
     ]);
-
-    this._genesisHash = genesisHash || (await this.#getGenesisHashFallback());
+    genesisHash ||= await this.#getGenesisHashFallback();
 
     const newBestRuntime = await this.chainHead.bestRuntimeVersion();
-    if (!this._runtimeVersion || newBestRuntime.specVersion !== this._runtimeVersion.specVersion) {
-      this._runtimeVersion = newBestRuntime;
+    if (superseded()) return;
 
-      let metadata;
-      if (await this.shouldPreloadMetadata()) {
-        metadata = await this.fetchMetadata();
-      }
-
-      await this.setupMetadata(metadata);
+    this._genesisHash = genesisHash;
+    if (newBestRuntime.specVersion !== this._runtimeVersion?.specVersion) {
+      await this.setupMetadata(undefined, newBestRuntime, superseded);
+      if (superseded()) return;
     }
 
     if (shouldInitialize) {
@@ -237,20 +234,33 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   }
 
   protected subscribeRuntimeUpgrades() {
-    this.chainHead.on('bestBlock', this.onRuntimeUpgrade);
+    let checking = false;
+
+    this.chainHead.on('bestBlock', async (block: PinnedBlock) => {
+      if (checking || !block.runtime) return;
+      if (block.runtime.specVersion === this._runtimeVersion?.specVersion && !this._runtimeUpgrading) return;
+
+      checking = true;
+
+      try {
+        await this.onRuntimeUpgrade(block);
+      } catch (e) {
+        if (this._runtimeVersion) {
+          console.warn(
+            `Failed to check runtime upgrade at block #${block.number}, retrying on the next best block...`,
+            e,
+          );
+        }
+      } finally {
+        checking = false;
+      }
+    });
+
     this.#subscribeStalingDetection();
   }
 
   protected onRuntimeUpgrade = async (block: PinnedBlock) => {
-    const runtimeUpgraded = block.runtime && block.runtime.specVersion !== this._runtimeVersion?.specVersion;
-    if (!runtimeUpgraded) return;
-
-    this.startRuntimeUpgrade();
-
-    this._runtimeVersion = block.runtime;
-
-    const newMetadata = await this.fetchMetadata(undefined, this._runtimeVersion);
-    await this.setupMetadata(newMetadata);
+    if (!block.runtime) return;
 
     const blockInfo: BlockInfo = {
       hash: block.hash,
@@ -259,24 +269,13 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
       runtimeUpgraded: block.runtimeUpgraded === true,
     };
 
-    this.emit('runtimeUpgraded', this._runtimeVersion, blockInfo);
-
-    this.doneRuntimeUpgrade();
+    await this.applyRuntimeUpgrade(block.runtime, blockInfo);
   };
 
-  protected override async setMetadata(metadata: Metadata) {
-    this._metadata = metadata;
-
+  protected override async detectHasher(): Promise<HashFn | undefined> {
     // Here we assume that hasher method of a chain is less likely to change via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (!this.#hasher && !this.options.hasher) {
-      this.#hasher = await this.chainHead.hasher();
-    }
-
-    this._registry = new PortableRegistry<ChainApi['types']>(
-      metadata.latest, // --
-      this.#hasher || this.options.hasher,
-    );
+    return this.options.hasher ?? (this.#hasher ??= await this.chainHead.hasher());
   }
 
   #subscribeStalingDetection() {
@@ -291,7 +290,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   }
 
   protected override async beforeDisconnect(): Promise<void> {
-    await this.chainHead.unfollow();
+    await this._chainHead?.unfollow();
   }
 
   protected override cleanUp() {
@@ -330,9 +329,9 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     return this.callAt();
   }
 
-  protected override callAt(blockHash?: BlockHash): ChainApi['call'] {
+  protected override callAt(blockHash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
     return newProxyChain({
-      executor: new RuntimeApiExecutorV2(this, this.chainHead, blockHash),
+      executor: new RuntimeApiExecutorV2(this, this.chainHead, blockHash, runtimeVersion),
     }) as ChainApi['call'];
   }
 

@@ -15,8 +15,10 @@ Battle tests for endpoint failover. Each RPC endpoint the client sees is a `Faul
 `drop('reset')` cuts open connections abnormally (1006), `drop(1000)` closes them cleanly.
 `kill()` and `revive()` take an endpoint down and up again.
 On a working connection, `failMethods` answers chosen RPC methods with an error (an endpoint the
-client cannot initialize on), `noBlocks` swallows every new-block notification, and `injectStop()`
-sends a chainHead `stop` event.
+client cannot initialize on), `noBlocks` swallows every new-block notification, `injectStop()`
+sends a chainHead `stop` event, and `injectRuntimeUpgrade()` synthesizes realistic runtime upgrade
+boundaries (with optional transient metadata/version errors, TCP resets, `chainHead` stops, or
+lagging peers) as exercised by `src/tests/5-runtime-upgrade.spec.ts`.
 
 The specs check the client's behaviour, not the proxy's: `connect()` resolves or rejects in time
 with the right error, queries and best blocks continue after a failure, nothing hangs, nothing is

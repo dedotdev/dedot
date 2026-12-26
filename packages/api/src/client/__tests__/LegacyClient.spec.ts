@@ -8,6 +8,7 @@ import * as $ from '@dedot/shape';
 import { createShape } from '@dedot/shape';
 import {
   blake2_256,
+  deferred,
   HexString,
   hexToU8a,
   keccak_256,
@@ -1064,6 +1065,269 @@ describe('LegacyClient', () => {
           expect(newVersion?.specVersion).toEqual(nextRuntime.specVersion);
           expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
         });
+
+        it('should not warn or leak pending state when disconnected during an in-flight check', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const rpcGate = deferred<RuntimeVersion>();
+
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              return rpcGate.promise;
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await waitFor(20);
+
+          await api.disconnect();
+
+          // Late RPC resolves after disconnect/cleanUp
+          rpcGate.resolve({
+            ...MockedRuntimeVersion,
+            specVersion: MockedRuntimeVersion.specVersion + 1,
+          } as RuntimeVersion);
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).not.toHaveBeenCalled();
+
+          // Reconnecting the same instance starts with fresh state: non-upgrade blocks are not checked
+          const atBlockRequests: HexString[] = [];
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              atBlockRequests.push(params[0]);
+              return MockedRuntimeVersion;
+            },
+          });
+
+          await api.connect();
+          notifyBestBlock(101, false);
+          await waitFor(20);
+          expect(atBlockRequests).toEqual([]);
+        });
+
+        it('should clean up pending check even when disconnected while reconnecting', async () => {
+          const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const rpcGate = deferred<RuntimeVersion>();
+
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              return rpcGate.promise;
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await waitFor(20);
+
+          // Disconnecting while reconnecting skips beforeDisconnect(); cleanUp() must still mark done
+          // and must not send `chain_unsubscribeNewHeads` on an already-disconnected provider
+          const providerSendSpy = vi.spyOn(provider, 'send');
+          provider.setStatus('reconnecting');
+          await api.disconnect();
+
+          expect(providerSendSpy).not.toHaveBeenCalledWith('chain_unsubscribeNewHeads', expect.anything());
+
+          rpcGate.reject(new Error('disconnected'));
+          await waitFor(20);
+
+          expect(unhandled).toEqual([]);
+          expect(warnSpy).not.toHaveBeenCalled();
+
+          // Reconnecting the same instance must not trigger a spurious upgrade check
+          const atBlockRequests: HexString[] = [];
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => {
+              if (!params?.[0]) return MockedRuntimeVersion;
+              atBlockRequests.push(params[0]);
+              return MockedRuntimeVersion;
+            },
+          });
+
+          await api.connect();
+          notifyBestBlock(101, false);
+          await waitFor(20);
+          expect(atBlockRequests).toEqual([]);
+        });
+
+        it('should reject pending getRuntimeVersion() on disconnect instead of hanging', async () => {
+          vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          let metadataRequests = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => (params?.[0] ? nextRuntime : MockedRuntimeVersion),
+            state_call: async () => {
+              metadataRequests += 1;
+              throw new Error('Metadata is not available');
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(metadataRequests).toBeGreaterThan(0));
+          await waitFor(20);
+
+          const pending = api.getRuntimeVersion();
+          await api.disconnect();
+
+          await expect(pending).rejects.toThrow('Make sure to call `.connect()` method first');
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should release waiting getRuntimeVersion() immediately when reconnection applies the upgrade', async () => {
+          vi.spyOn(console, 'warn').mockImplementation(() => {});
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          let metadataAvailable = false;
+          let metadataRequests = 0;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async () => nextRuntime,
+            state_call: async () => {
+              metadataRequests += 1;
+              if (!metadataAvailable) throw new Error('Metadata is not available');
+              return '0x';
+            },
+          });
+
+          notifyBestBlock(100, true);
+          await vi.waitFor(() => expect(metadataRequests).toBeGreaterThan(0));
+          await waitFor(20);
+
+          const pending = api.getRuntimeVersion();
+
+          // Reconnect applies the new runtime version & metadata before any new block arrives
+          metadataAvailable = true;
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+
+          const resolved = await pending;
+          expect(resolved.specVersion).toEqual(nextRuntime.specVersion);
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should pass block hash to state_getMetadata fallback during runtime upgrade', async () => {
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          const stateGetMetadataCalls: unknown[][] = [];
+          const defaultGetMetadata = provider.rpcRequests.state_getMetadata;
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async (params) => (params?.[0] ? nextRuntime : MockedRuntimeVersion),
+            state_call: async (params) => {
+              if (params[0] === 'Metadata_metadata_versions') {
+                // Compact len 1 + u32 LE 15
+                return '0x040f000000';
+              }
+              throw new Error('Metadata_metadata_at_version failed');
+            },
+            state_getMetadata: async (params) => {
+              stateGetMetadataCalls.push(params);
+              return defaultGetMetadata(params);
+            },
+          });
+
+          const upgradedBlock = new Promise<HexString>((resolve) => {
+            api.once('runtimeUpgraded', (_, at) => resolve(at.hash));
+          });
+
+          notifyBestBlock(100, true);
+          const hash = await upgradedBlock;
+
+          expect(stateGetMetadataCalls).toEqual([[hash]]);
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should still emit runtimeUpgraded if reconnect commits the same version from cache while upgrade fetch is in flight', async () => {
+          const nextRuntime = {
+            ...MockedRuntimeVersion,
+            specVersion: api.runtimeVersion.specVersion + 1,
+          } as RuntimeVersion;
+
+          const store = new Map<string, string>([
+            [`RAW_META/${api.genesisHash}/${nextRuntime.specVersion}`, westendMetadataV16],
+          ]);
+          const cacheStorage = {
+            get: async (k: string) => store.get(k) ?? null,
+            set: async (k: string, v: string) => (store.set(k, v), v),
+            remove: async (k: string) => void store.delete(k),
+            clear: async () => store.clear(),
+            length: async () => store.size,
+            keys: async () => Array.from(store.keys()),
+          };
+
+          (api as any)._options.cacheMetadata = true;
+          (api as any)._options.cacheStorage = cacheStorage;
+          (api as any)._localCache = cacheStorage;
+
+          const upgradeMetaStarted = deferred<void>();
+          const upgradeMetaGate = deferred<HexString>();
+          provider.setRpcRequests({
+            state_getRuntimeVersion: async () => nextRuntime,
+            state_call: async () => {
+              upgradeMetaStarted.resolve();
+              return upgradeMetaGate.promise;
+            },
+          });
+
+          const upgraded: number[] = [];
+          api.on('runtimeUpgraded', (v) => upgraded.push(v.specVersion));
+
+          // Upgrade check starts fetching metadata over RPC and stalls
+          notifyBestBlock(100, true);
+          await upgradeMetaStarted.promise;
+
+          // Reconnect loads the same v2 metadata from local cache and commits v2 first
+          const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+          provider.setStatus('disconnected');
+          provider.setStatus('connected');
+          await ready;
+          expect(api.runtimeVersion.specVersion).toBe(nextRuntime.specVersion);
+          expect(api.metadata.version).toBe('V16');
+
+          // Stalled upgrade metadata fetch resolves; runtimeUpgraded must still be announced
+          upgradeMetaGate.resolve('0x');
+          await vi.waitFor(() => expect(upgraded).toEqual([nextRuntime.specVersion]));
+          expect(api.metadata.version).toBe('V16');
+          expect(unhandled).toEqual([]);
+        });
+
+        it('should not repopulate _metadata or _registry when disconnect() runs during async hasher fallback detection', async () => {
+          const initProvider = new MockProvider();
+          const finalizedHeadStarted = deferred<void>();
+          const finalizedHeadGate = deferred<HexString>();
+          initProvider.setRpcRequests({
+            chain_getFinalizedHead: () => {
+              finalizedHeadStarted.resolve();
+              return finalizedHeadGate.promise;
+            },
+          });
+
+          const client = new LegacyClient({ provider: initProvider });
+          const connectPromise = client.connect();
+          await finalizedHeadStarted.promise;
+
+          // Disconnect while detectHasher() is awaiting chain_getFinalizedHead()
+          await client.disconnect();
+
+          finalizedHeadGate.resolve('0x0000000000000000000000000000000000000000000000000000000000000000');
+          await waitFor(30);
+
+          expect((client as any)._metadata).toBeUndefined();
+          expect((client as any)._registry).toBeUndefined();
+          expect((client as any)._runtimeVersion).toBeUndefined();
+          expect(unhandled).toEqual([]);
+          expect(connectPromise).toBeInstanceOf(Promise);
+        });
       });
     });
   });
@@ -1243,6 +1507,54 @@ describe('LegacyClient', () => {
 
       await api2.clearCache();
       await api2.disconnect();
+    });
+
+    it('should load upgraded metadata from local cache on reconnect without fetching over RPC', async () => {
+      const store = new Map<string, string>();
+      const cacheStorage = {
+        get: async (k: string) => store.get(k) ?? null,
+        set: async (k: string, v: string) => {
+          store.set(k, v);
+          return v;
+        },
+        remove: async (k: string) => {
+          store.delete(k);
+        },
+        clear: async () => {
+          store.clear();
+        },
+        length: async () => store.size,
+        keys: async () => Array.from(store.keys()),
+      };
+
+      const api = await LegacyClient.new({ provider, cacheMetadata: true, cacheStorage });
+      expect(api.metadata.version).toBe('V15');
+      const newSpecVersion = api.runtimeVersion.specVersion + 1;
+
+      // Pre-populate the cache entry for the upgraded spec version with distinct V16 metadata
+      const newKey = `RAW_META/${api.genesisHash}/${newSpecVersion}`;
+      store.set(newKey, westendMetadataV16);
+
+      provider.setRpcRequest(
+        'state_getRuntimeVersion',
+        () => ({ ...MockedRuntimeVersion, specVersion: newSpecVersion }) as RuntimeVersion,
+      );
+
+      const cacheGetSpy = vi.spyOn(cacheStorage, 'get');
+      const providerSendSpy = vi.spyOn(provider, 'send');
+      const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+
+      provider.setStatus('disconnected');
+      provider.setStatus('connected');
+      await ready;
+
+      expect(api.runtimeVersion.specVersion).toBe(newSpecVersion);
+      expect(cacheGetSpy).toHaveBeenCalledWith(newKey);
+      expect(api.metadata.version).toBe('V16');
+      expect(providerSendSpy).not.toHaveBeenCalledWith('state_call', expect.anything());
+      expect(providerSendSpy).not.toHaveBeenCalledWith('state_getMetadata', expect.anything());
+
+      await api.disconnect();
     });
   });
 

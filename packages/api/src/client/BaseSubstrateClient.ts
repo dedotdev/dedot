@@ -28,7 +28,9 @@ import {
   calcRuntimeApiHash,
   deferred,
   Deferred,
+  DedotError,
   ensurePresence as _ensurePresence,
+  HashFn,
   HexString,
   JsonRpcV2NotSupportedError,
   LRUCache,
@@ -45,6 +47,7 @@ import type {
   ApiEvent,
   ApiOptions,
   BlockExplorer,
+  BlockInfo,
   EventHandlerFn,
   IChainSpec,
   ISubstrateClient,
@@ -95,6 +98,8 @@ export abstract class BaseSubstrateClient<
   #initFailures: number = 0;
   // The endpoints those failures happened on
   #initFailedEndpoints: Set<string | undefined> = new Set();
+  // The initialization in progress. Replaced by the next connection, dropped by cleanUp()
+  #initAttempt?: { endpoint?: string };
 
   protected constructor(
     public rpcVersion: RpcVersion,
@@ -132,47 +137,52 @@ export abstract class BaseSubstrateClient<
     }
   }
 
-  protected async setupMetadata(preloadMetadata: Metadata | undefined) {
-    let metadata: Metadata | undefined = preloadMetadata;
+  /**
+   * Load the metadata of `runtimeVersion` (options -> local cache -> network), then commit metadata,
+   * registry & runtime version in one synchronous step, so they never get out of sync.
+   *
+   * @returns `false` if nothing was committed: a newer runtime, connection or a disconnect came first
+   */
+  protected async setupMetadata(
+    preloadMetadata: Metadata | undefined,
+    runtimeVersion: SubstrateRuntimeVersion,
+    superseded: () => boolean = () => false,
+  ): Promise<boolean> {
+    const prevRuntimeVersion = this._runtimeVersion;
+    const metadataKey = this.getMetadataKey(runtimeVersion);
 
-    let shouldUpdateCache = !!metadata;
+    let metadata = preloadMetadata ?? this.getMetadataFromOptions(runtimeVersion);
+    let shouldUpdateCache = !!preloadMetadata;
 
-    if (!metadata) {
-      metadata = this.getMetadataFromOptions(this._runtimeVersion);
+    if (!metadata && this._localCache && this._options.cacheMetadata) {
+      try {
+        const cachedRawMetadata = await this._localCache.get(metadataKey);
+        if (cachedRawMetadata) metadata = $Metadata.tryDecode(cachedRawMetadata);
+      } catch (e) {
+        console.error('Cannot decode raw metadata, try fetching fresh metadata from chain.', e);
+      }
     }
 
-    const metadataKey = this.currentMetadataKey;
-    try {
-      if (this._localCache && this._options.cacheMetadata) {
-        if (!metadata) {
-          try {
-            const cachedRawMetadata = await this._localCache.get(metadataKey);
-            if (cachedRawMetadata) {
-              metadata = $Metadata.tryDecode(cachedRawMetadata);
-            }
-          } catch (e) {
-            console.error('Cannot decode raw metadata, try fetching fresh metadata from chain.', e);
-          }
-        }
-      }
-    } finally {
-      if (!metadata) {
-        metadata = await this.fetchMetadata();
+    if (superseded()) return false;
 
-        if (this._options.cacheMetadata) shouldUpdateCache = true;
-      }
+    if (!metadata) {
+      metadata = await this.fetchMetadata(undefined, runtimeVersion);
+      shouldUpdateCache = !!this._options.cacheMetadata;
     }
 
     if (shouldUpdateCache && this._localCache) {
-      const encodedMetadata = u8aToHex($Metadata.tryEncode(metadata));
-      await this.safeSetMetadataToCache(metadataKey, encodedMetadata);
+      await this.safeSetMetadataToCache(metadataKey, u8aToHex($Metadata.tryEncode(metadata)));
     }
 
-    if (!metadata) {
-      throw new Error('Cannot load metadata');
-    }
+    const hasher = await this.detectHasher(metadata);
+    if (superseded() || this._runtimeVersion !== prevRuntimeVersion) return false;
 
-    await this.setMetadata(metadata);
+    this._metadata = metadata;
+    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, hasher);
+    this._runtimeVersion = runtimeVersion;
+    this.doneRuntimeUpgrade();
+
+    return true;
   }
 
   /**
@@ -208,9 +218,8 @@ export abstract class BaseSubstrateClient<
     }
   }
 
-  protected async setMetadata(metadata: Metadata) {
-    this._metadata = metadata;
-    this._registry = new PortableRegistry<ChainApi['types']>(metadata.latest, this.options.hasher);
+  protected async detectHasher(_metadata: Metadata): Promise<HashFn | undefined> {
+    return this.options.hasher;
   }
 
   protected getMetadataKey(runtime?: SubstrateRuntimeVersion): MetadataKey {
@@ -272,13 +281,13 @@ export abstract class BaseSubstrateClient<
     const supportedV2 = runtime ? runtime.apis[MetadataApiHash] === 2 : true;
 
     if (supportedV2) {
-      const versions: number[] = ((await this.callAt(hash).metadata.metadataVersions()) as number[]) // --
+      const versions: number[] = ((await this.callAt(hash, runtime).metadata.metadataVersions()) as number[]) // --
         .filter((v) => SUPPORTED_METADATA_VERSIONS.includes(v))
         .sort((a, b) => b - a); // sort desc, bigger first
 
       for (const version of versions) {
         try {
-          const rawMetadata = await this.callAt(hash).metadata.metadataAtVersion(version);
+          const rawMetadata = await this.callAt(hash, runtime).metadata.metadataAtVersion(version);
           if (!rawMetadata) continue;
 
           return $Metadata.tryDecode(rawMetadata);
@@ -287,9 +296,11 @@ export abstract class BaseSubstrateClient<
     }
 
     try {
-      return $Metadata.tryDecode(await this.callAt(hash).metadata.metadata());
-    } catch {
-      return await this.rpc.state_getMetadata();
+      return $Metadata.tryDecode(await this.callAt(hash, runtime).metadata.metadata());
+    } catch (e) {
+      if (this.rpcVersion === 'v2') throw e;
+
+      return hash ? await this.rpc.state_getMetadata(hash) : await this.rpc.state_getMetadata();
     }
   }
 
@@ -327,11 +338,13 @@ export abstract class BaseSubstrateClient<
   }
 
   protected cleanUp() {
+    this.#initAttempt = undefined;
     this.#initialized = false;
     this._registry = undefined;
     this._metadata = undefined;
     this._genesisHash = undefined;
     this._runtimeVersion = undefined;
+    this.doneRuntimeUpgrade();
     this._localCache = undefined;
     this._apiAtCache.clear();
     this.cleanupStalingDetection();
@@ -395,16 +408,39 @@ export abstract class BaseSubstrateClient<
   }
 
   protected onConnected = async (endpoint?: string) => {
-    // Remember what we knew before this attempt, so a failed re-initialization can be rolled back
-    const prevRuntimeVersion = this._runtimeVersion;
+    const dropped = this.#initAttempt;
+    if (!this.#initialized) this.cleanUp();
+
+    const attempt = (this.#initAttempt = { endpoint });
+    const superseded = () => this.#initAttempt !== attempt;
 
     try {
-      await this.initialize();
+      // The previous connection dropped before its initialization finished, that is a failure too
+      if (dropped && this.countInitFailure(dropped.endpoint)) {
+        this.#initAttempt = undefined;
+        console.error(`Failed to initialize the client after ${this.#initFailures} attempts, giving up.`);
+        const error = new DedotError(`Connection to ${dropped.endpoint} dropped while initializing the client`);
+        // @ts-ignore — keep emitting 'error' for external observability
+        this.emit('error', error);
+        // @ts-ignore — surface init failure so the pending connect() promise can reject
+        this.emit('initError', error);
+        return;
+      }
 
+      await this.initialize(superseded);
+      if (superseded()) return;
+
+      this.#initAttempt = undefined;
       this.#initialized = true;
       this.#initFailures = 0;
       this.#initFailedEndpoints.clear();
+
+      // @ts-ignore
+      this.emit('ready');
     } catch (e: any) {
+      if (superseded()) return;
+      this.#initAttempt = undefined;
+
       // @ts-ignore — keep emitting 'error' for external observability
       this.emit('error', e);
 
@@ -412,8 +448,7 @@ export abstract class BaseSubstrateClient<
       // automatic retry, switch over to a different endpoint and re-initialize there
       // instead of giving up on the current one
       if (this.shouldSwitchEndpointOnInitError(e)) {
-        this.#initFailures += 1;
-        this.resetAfterInitFailure(prevRuntimeVersion);
+        this.resetAfterInitFailure();
 
         if (await this.switchEndpointOnInitError(e, endpoint)) return;
       }
@@ -422,6 +457,17 @@ export abstract class BaseSubstrateClient<
       this.emit('initError', e);
     }
   };
+
+  /** @returns `true` if the client should give up */
+  protected countInitFailure(endpoint?: string): boolean {
+    if (!(this.provider instanceof WsProvider) || !this.provider.retryEnabled) return false;
+    const { maxRetryAttempts } = this.provider;
+    const failedBefore = this.#initFailedEndpoints.has(endpoint);
+    this.#initFailedEndpoints.add(endpoint);
+    this.#initFailures += 1;
+
+    return maxRetryAttempts !== undefined ? this.#initFailures > maxRetryAttempts : !this.#initialized && failedBefore;
+  }
 
   protected shouldSwitchEndpointOnInitError(e: any): boolean {
     // JSON-RPC v2 not supported is a terminal error, switching endpoint won't help
@@ -436,13 +482,8 @@ export abstract class BaseSubstrateClient<
    * endpoint) does not mistake a half-initialized client for an initialized one and skip
    * setting up metadata & subscriptions.
    */
-  protected resetAfterInitFailure(prevRuntimeVersion?: SubstrateRuntimeVersion) {
-    if (this.#initialized) {
-      // Re-initialization after a reconnect: the client was fully set up before, only the
-      // runtime version may have moved ahead of the metadata - roll it back so the next
-      // attempt detects the change again
-      this._runtimeVersion = prevRuntimeVersion;
-    } else {
+  protected resetAfterInitFailure() {
+    if (!this.#initialized) {
       // Never been ready: start over from scratch
       this.cleanUp();
     }
@@ -463,13 +504,8 @@ export abstract class BaseSubstrateClient<
    */
   protected async switchEndpointOnInitError(e: any, endpoint?: string): Promise<boolean> {
     const provider = this.provider as WsProvider;
-    const { maxRetryAttempts, retryDelayMs } = provider;
-
-    const failedBefore = this.#initFailedEndpoints.has(endpoint);
-    this.#initFailedEndpoints.add(endpoint);
-
-    const giveUp =
-      maxRetryAttempts !== undefined ? this.#initFailures > maxRetryAttempts : !this.#initialized && failedBefore;
+    const { retryDelayMs } = provider;
+    const giveUp = this.countInitFailure(endpoint);
 
     if (giveUp) {
       console.error(`Failed to initialize the client after ${this.#initFailures} attempts, giving up.`);
@@ -499,15 +535,12 @@ export abstract class BaseSubstrateClient<
 
   protected onDisconnected = async () => {};
 
-  protected async initialize() {
+  protected async initialize(superseded: () => boolean) {
     await this.initializeLocalCache();
-    await this.doInitialize();
-
-    // @ts-ignore
-    this.emit('ready');
+    await this.doInitialize(superseded);
   }
 
-  protected async doInitialize() {
+  protected async doInitialize(_superseded: () => boolean) {
     throw new Error('Unimplemented!');
   }
 
@@ -537,17 +570,46 @@ export abstract class BaseSubstrateClient<
   protected doneRuntimeUpgrade() {
     if (!this._runtimeUpgrading) return;
 
-    this._runtimeUpgrading.resolve();
-
-    setTimeout(() => {
-      this._runtimeUpgrading = undefined;
-    });
+    const upgrading = this._runtimeUpgrading;
+    this._runtimeUpgrading = undefined;
+    upgrading.resolve();
   }
 
   protected async ensureRuntimeUpgraded() {
     if (!this._runtimeUpgrading) return;
 
     await this._runtimeUpgrading.promise;
+  }
+
+  protected async applyRuntimeUpgrade(
+    runtimeVersion: SubstrateRuntimeVersion,
+    block: BlockInfo,
+    hash?: BlockHash,
+  ): Promise<void> {
+    const prevRuntimeVersion = this._runtimeVersion;
+    if (!prevRuntimeVersion) return;
+
+    // Check if the spec version has actually changed
+    if (runtimeVersion.specVersion === prevRuntimeVersion.specVersion) {
+      // If a previous attempt failed after starting the upgrade and the new runtime got applied
+      // meanwhile (e.g: on reconnection), release callers of `getRuntimeVersion()` waiting for it
+      this.doneRuntimeUpgrade();
+      return;
+    }
+
+    // Keep the upgrade started by a failed attempt, callers of `getRuntimeVersion()` are waiting for it
+    if (!this._runtimeUpgrading) this.startRuntimeUpgrade();
+
+    // Fetch & set up metadata before committing `_runtimeVersion` so concurrent reconnects
+    // (`onConnected`) and sync readers never observe uncommitted `runtimeVersion` paired with old metadata.
+    const metadata = await this.fetchMetadata(hash, runtimeVersion);
+    if (this._runtimeVersion === prevRuntimeVersion) await this.setupMetadata(metadata, runtimeVersion);
+
+    // Still announce the upgrade if a reconnection applied this same runtime first
+    if (this._runtimeVersion?.specVersion !== runtimeVersion.specVersion) return;
+
+    // @ts-ignore
+    this.emit('runtimeUpgraded', runtimeVersion, block);
   }
 
   /// --- Public APIs ---
@@ -631,7 +693,7 @@ export abstract class BaseSubstrateClient<
   }
 
   // For internal use with caution
-  protected callAt(hash?: BlockHash): ChainApi['call'] {
+  protected callAt(hash?: BlockHash, runtimeVersion?: SubstrateRuntimeVersion): ChainApi['call'] {
     throw new Error('Unimplemented!');
   }
 
