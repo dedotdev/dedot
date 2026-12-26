@@ -1,8 +1,10 @@
 import { MaxRetryAttemptedError, WsProvider, type WsProviderOptions } from '@dedot/providers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BaseSubstrateClient } from '../BaseSubstrateClient.js';
+import { LegacyClient } from '../LegacyClient.js';
+import { V2Client } from '../V2Client.js';
 
-type Responder = (endpoint: string, method: string, params: any[]) => any;
+type Responder = (endpoint: string, method: string, params: any[], socket: FakeSocket) => any;
 
 // A websocket that opens on its own and answers every request through the responder,
 // so the real WsProvider reconnection logic runs without any network
@@ -43,8 +45,11 @@ class FakeSocket {
     setTimeout(() => {
       if (this.readyState !== 1) return;
 
+      const result = this.respond(this.url, method, params, this);
+      if (this.readyState !== 1) return;
+
       this.onmessage?.({
-        data: JSON.stringify({ jsonrpc: '2.0', id, result: this.respond(this.url, method, params) }),
+        data: JSON.stringify({ jsonrpc: '2.0', id, result }),
       });
     }, 0);
   }
@@ -350,4 +355,67 @@ describe('Disconnecting while the provider is reconnecting', () => {
     await client.disconnect();
     expect(client.goodbyes).toBe(1);
   });
+});
+
+describe('Connection dropped during initialization', () => {
+  const v2Methods = [
+    'chainHead_v1_follow',
+    'chainHead_v1_unfollow',
+    'chainHead_v1_header',
+    'chainHead_v1_body',
+    'chainHead_v1_storage',
+    'chainHead_v1_call',
+    'chainHead_v1_unpin',
+    'chainHead_v1_continue',
+    'chainHead_v1_stopOperation',
+    'chainSpec_v1_genesisHash',
+  ];
+
+  const dropOnFollow: Responder = (_endpoint, method, _params, socket) => {
+    if (method === 'rpc_methods') return { methods: v2Methods };
+    if (method === 'chainHead_v1_follow') socket.drop();
+    return null;
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('rejects V2Client.connect() instead of looping forever when an endpoint drops on follow (with maxRetryAttempts)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const provider = new FakeWsProvider({ endpoint: BAD_1, retryDelayMs: 10, maxRetryAttempts: 2 }, dropOnFollow);
+    provider.on('error', () => {});
+
+    await expect(V2Client.new({ provider, stalingDetectionTimeout: 0 })).rejects.toThrow(/dropped while initializing/);
+    // 1 initial + 2 retries + 1 reconnect that detects the 3rd drop and gives up
+    expect(provider.sockets.length).toBeLessThanOrEqual(5);
+    expect(provider.status).toBe('disconnected');
+  }, 5_000);
+
+  it('rejects V2Client.connect() when every endpoint drops during follow without maxRetryAttempts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const provider = new FakeWsProvider({ endpoint: [BAD_1, BAD_2], retryDelayMs: 10 }, dropOnFollow);
+    provider.on('error', () => {});
+
+    await expect(V2Client.new({ provider, stalingDetectionTimeout: 0 })).rejects.toThrow(/dropped while initializing/);
+    expect(new Set(provider.visited)).toEqual(new Set([BAD_1, BAD_2]));
+    expect(provider.sockets.length).toBeLessThanOrEqual(5);
+    expect(provider.status).toBe('disconnected');
+  }, 5_000);
+
+  it('rejects LegacyClient.connect() when the endpoint drops mid-initialization without maxRetryAttempts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const provider = new FakeWsProvider({ endpoint: BAD_1, retryDelayMs: 10 }, (_ep, method, _params, socket) => {
+      if (method === 'chain_getBlockHash') return '0x0000000000000000000000000000000000000000000000000000000000000000';
+      if (method === 'state_getRuntimeVersion') socket.drop();
+      return null;
+    });
+    provider.on('error', () => {});
+
+    await expect(LegacyClient.new({ provider, stalingDetectionTimeout: 0 })).rejects.toThrow(
+      /dropped while initializing/,
+    );
+    expect(provider.sockets.length).toBeLessThanOrEqual(4);
+    expect(provider.status).toBe('disconnected');
+  }, 5_000);
 });

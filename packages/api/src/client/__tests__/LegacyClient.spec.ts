@@ -1213,51 +1213,6 @@ describe('LegacyClient', () => {
           expect(unhandled).toEqual([]);
         });
 
-        it('should not pre-mutate _runtimeVersion during reconnect metadata fetch', async () => {
-          const originalRuntime = api.runtimeVersion;
-          const nextRuntime = {
-            ...MockedRuntimeVersion,
-            specVersion: originalRuntime.specVersion + 1,
-          } as RuntimeVersion;
-
-          const firstMetaGate = deferred<HexString>();
-          let metaCalls = 0;
-          provider.setRpcRequests({
-            state_getRuntimeVersion: async () => nextRuntime,
-            state_call: async () => {
-              metaCalls += 1;
-              if (metaCalls === 1) return firstMetaGate.promise;
-              return '0x';
-            },
-          });
-
-          // First reconnect stalls in fetchMetadata
-          provider.setStatus('disconnected');
-          provider.setStatus('connected');
-          await vi.waitFor(() => expect(metaCalls).toBe(1));
-
-          // _runtimeVersion must still be originalRuntime while metadata is in flight
-          expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
-
-          // A second reconnect while the first fetchMetadata is stalled must still see the specVersion change
-          let readyCount = 0;
-          api.on('ready', () => {
-            readyCount += 1;
-          });
-          const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
-          provider.setStatus('disconnected');
-          provider.setStatus('connected');
-          await ready;
-
-          expect(metaCalls).toBeGreaterThanOrEqual(2);
-          expect(api.runtimeVersion.specVersion).toEqual(nextRuntime.specVersion);
-
-          firstMetaGate.resolve('0x');
-          await waitFor(20);
-          expect(readyCount).toBe(1);
-          expect(unhandled).toEqual([]);
-        });
-
         it('should pass block hash to state_getMetadata fallback during runtime upgrade', async () => {
           const nextRuntime = {
             ...MockedRuntimeVersion,
@@ -1292,68 +1247,56 @@ describe('LegacyClient', () => {
           expect(unhandled).toEqual([]);
         });
 
-        it('should still emit ready on reconnect when an in-band runtime upgrade commits first on the same connection', async () => {
-          const v2Runtime = {
+        it('should still emit runtimeUpgraded if reconnect commits the same version from cache while upgrade fetch is in flight', async () => {
+          const nextRuntime = {
             ...MockedRuntimeVersion,
             specVersion: api.runtimeVersion.specVersion + 1,
           } as RuntimeVersion;
 
-          const cacheGetStarted = deferred<void>();
-          const cacheGetGate = deferred<string | null>();
+          const store = new Map<string, string>([
+            [`RAW_META/${api.genesisHash}/${nextRuntime.specVersion}`, westendMetadataV16],
+          ]);
           const cacheStorage = {
-            get: async () => {
-              cacheGetStarted.resolve();
-              return cacheGetGate.promise;
-            },
-            set: async (_k: string, v: string) => v,
-            remove: async () => {},
-            clear: async () => {},
-            length: async () => 0,
-            keys: async () => [],
+            get: async (k: string) => store.get(k) ?? null,
+            set: async (k: string, v: string) => (store.set(k, v), v),
+            remove: async (k: string) => void store.delete(k),
+            clear: async () => store.clear(),
+            length: async () => store.size,
+            keys: async () => Array.from(store.keys()),
           };
 
           (api as any)._options.cacheMetadata = true;
           (api as any)._options.cacheStorage = cacheStorage;
           (api as any)._localCache = cacheStorage;
 
+          const upgradeMetaStarted = deferred<void>();
+          const upgradeMetaGate = deferred<HexString>();
           provider.setRpcRequests({
-            state_getRuntimeVersion: async () => v2Runtime,
-            state_call: async (params) => {
-              if (params[0] === 'Metadata_metadata_versions') {
-                return '0x0410000000';
-              }
-              throw new Error('force state_getMetadata fallback');
+            state_getRuntimeVersion: async () => nextRuntime,
+            state_call: async () => {
+              upgradeMetaStarted.resolve();
+              return upgradeMetaGate.promise;
             },
-            state_getMetadata: async () => westendMetadataV16,
           });
 
-          let readyCount = 0;
-          const ready = new Promise<void>((resolve) => {
-            api.on('ready', () => {
-              readyCount += 1;
-              resolve();
-            });
-          });
-          const upgraded = new Promise<void>((resolve) => api.once('runtimeUpgraded', () => resolve()));
+          const upgraded: number[] = [];
+          api.on('runtimeUpgraded', (v) => upgraded.push(v.specVersion));
 
-          // Single reconnect pauses inside setupMetadata's cache lookup
+          // Upgrade check starts fetching metadata over RPC and stalls
+          notifyBestBlock(100, true);
+          await upgradeMetaStarted.promise;
+
+          // Reconnect loads the same v2 metadata from local cache and commits v2 first
+          const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
           provider.setStatus('disconnected');
           provider.setStatus('connected');
-          await cacheGetStarted.promise;
-
-          // An in-band runtime upgrade on this same connection commits v2 (V16) first
-          notifyBestBlock(100, true);
-          await upgraded;
-          expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+          await ready;
+          expect(api.runtimeVersion.specVersion).toBe(nextRuntime.specVersion);
           expect(api.metadata.version).toBe('V16');
 
-          // Now release reconnect's cache lookup with older V15 metadata
-          cacheGetGate.resolve(unwrapOpaqueMetadata(staticSubstrateV15));
-          await ready;
-
-          // Reconnect must still emit 'ready' without overwriting the V16 metadata committed in-band
-          expect(readyCount).toBe(1);
-          expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+          // Stalled upgrade metadata fetch resolves; runtimeUpgraded must still be announced
+          upgradeMetaGate.resolve('0x');
+          await vi.waitFor(() => expect(upgraded).toEqual([nextRuntime.specVersion]));
           expect(api.metadata.version).toBe('V16');
           expect(unhandled).toEqual([]);
         });
@@ -1376,7 +1319,6 @@ describe('LegacyClient', () => {
           // Disconnect while detectHasher() is awaiting chain_getFinalizedHead()
           await client.disconnect();
 
-          // Resolving (or rejecting) the stale hasher lookup must not repopulate _metadata or _registry
           finalizedHeadGate.resolve('0x0000000000000000000000000000000000000000000000000000000000000000');
           await waitFor(30);
 

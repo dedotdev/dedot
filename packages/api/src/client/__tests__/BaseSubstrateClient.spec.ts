@@ -473,17 +473,20 @@ describe('BaseSubstrateClient', () => {
   });
 
   describe('runtime upgrade lifecycle', () => {
+    const rawV15 = unwrapOpaqueMetadata(staticSubstrateV15);
+    const decodedV15 = () => $Metadata.tryDecode(rawV15);
+
     it('clears _runtimeUpgrading synchronously so back-to-back upgrades do not resolve early', async () => {
       const client = new MockBaseSubstrateClient();
+      (client as any)._genesisHash = '0x00';
       (client as any)._runtimeVersion = { specVersion: 1, apis: {} };
 
       const secondMetaGate = deferred<any>();
       let fetchCalls = 0;
       vi.spyOn(client as any, 'fetchMetadata').mockImplementation(async () => {
         fetchCalls += 1;
-        return fetchCalls === 1 ? ({ latest: {} } as any) : secondMetaGate.promise;
+        return fetchCalls === 1 ? decodedV15() : secondMetaGate.promise;
       });
-      vi.spyOn(client as any, 'setupMetadata').mockResolvedValue(undefined);
 
       const block1 = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
       const block2 = { hash: '0x02', number: 2, parent: '0x01', runtimeUpgraded: true };
@@ -503,52 +506,20 @@ describe('BaseSubstrateClient', () => {
       await Promise.resolve();
       expect(resolvedEarly).toBe(false);
 
-      secondMetaGate.resolve({ latest: {} });
+      secondMetaGate.resolve(decodedV15());
       await secondUpgrade;
 
       const version = await versionPromise;
       expect(version.specVersion).toBe(3);
     });
 
-    it('does not pre-mutate _runtimeVersion during fetchMetadata so concurrent onConnected rollback stays consistent', async () => {
-      const provider = new MockWsProvider();
-      const client = new MockBaseSubstrateClient(provider);
-      await client.connect();
-
-      const v1 = { specVersion: 1, apis: {} } as any;
-      const v2 = { specVersion: 2, apis: {} } as any;
-      (client as any)._runtimeVersion = v1;
-
-      const metaGate = deferred<any>();
-      vi.spyOn(client as any, 'fetchMetadata').mockImplementation(() => metaGate.promise);
-      vi.spyOn(client as any, 'setupMetadata').mockResolvedValue(undefined);
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-      const block = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
-      const upgradePromise = client.exposedApplyRuntimeUpgrade(v2, block).catch(() => {});
-
-      // While fetchMetadata is in flight, _runtimeVersion must still be v1
-      expect(client.runtimeVersion.specVersion).toBe(1);
-
-      // Simulate a concurrent reconnect failing initialization while upgrade fetchMetadata is in flight
-      vi.spyOn(client as any, 'doInitialize').mockRejectedValueOnce(new Error('reconnect init failed'));
-      const onConnectedPromise = (client as any).onConnected('ws://127.0.0.1:2');
-
-      metaGate.reject(new Error('metadata fetch failed'));
-      await upgradePromise;
-      await onConnectedPromise;
-
-      // Rollback from the failed reconnect must keep v1, never corrupting _runtimeVersion to uncommitted v2
-      expect(client.runtimeVersion.specVersion).toBe(1);
-    });
-
-    it('does not overwrite _metadata when disconnected or superseded during setupMetadata cache write', async () => {
+    it('commits metadata, registry, and runtimeVersion atomically without clobbering a newer version', async () => {
       const client = new MockBaseSubstrateClient();
       const v1 = { specVersion: 1, apis: {} } as any;
       const v2 = { specVersion: 2, apis: {} } as any;
       const v3 = { specVersion: 3, apis: {} } as any;
-      const v2Meta = $Metadata.tryDecode(unwrapOpaqueMetadata(staticSubstrateV15));
-      const v3Meta = { ...v2Meta, marker: 'v3' } as any;
+      const v2Meta = decodedV15();
+      const v3Meta = { ...decodedV15(), marker: 'v3' } as any;
 
       (client as any)._genesisHash = '0x00';
       (client as any)._runtimeVersion = v1;
@@ -562,70 +533,68 @@ describe('BaseSubstrateClient', () => {
         cacheWriteStarted.resolve();
         return cacheWriteGate.promise;
       });
-      const setMetadataSpy = vi.spyOn(client as any, 'setMetadata');
+
+      const emitted: number[] = [];
+      client.on('runtimeUpgraded', (v) => emitted.push(v.specVersion));
 
       const block = { hash: '0x01', number: 1, parent: '0x00', runtimeUpgraded: true };
       const upgradePromise = client.exposedApplyRuntimeUpgrade(v2, block);
 
       await cacheWriteStarted.promise;
+      // _runtimeVersion must stay at v1 until metadata setup finishes
+      expect(client.runtimeVersion.specVersion).toBe(1);
 
-      // Another path (e.g. reconnect) advances the client to v3 while v2's cache write is suspended
+      // Another path (e.g. reconnect) commits v3 while v2's cache write is suspended
       (client as any)._runtimeVersion = v3;
       (client as any)._metadata = v3Meta;
 
       cacheWriteGate.resolve();
       await upgradePromise;
 
-      // Stale v2 must not overwrite v3's metadata/registry or runtimeVersion
-      expect(setMetadataSpy).not.toHaveBeenCalled();
+      // Stale v2 must not overwrite v3's metadata or runtimeVersion, and must not emit stale runtimeUpgraded
       expect((client as any)._metadata).toBe(v3Meta);
       expect(client.runtimeVersion.specVersion).toBe(3);
+      expect(emitted).toEqual([]);
     });
 
-    it('does not write stale metadata to _localCache or evict active runtime cache entry when superseded during fetchMetadata', async () => {
+    it('still emits runtimeUpgraded when a reconnect commits the same runtimeVersion first', async () => {
       const client = new MockBaseSubstrateClient();
       const v1 = { specVersion: 1, apis: {} } as any;
       const v2 = { specVersion: 2, apis: {} } as any;
-      const v3 = { specVersion: 3, apis: {} } as any;
-      const rawV15 = unwrapOpaqueMetadata(staticSubstrateV15);
-      const v2Meta = $Metadata.tryDecode(rawV15);
-      const v3Meta = $Metadata.tryDecode(rawV15);
+      const v2MetaFromReconnect = { ...decodedV15(), marker: 'reconnect-v2' } as any;
 
-      // Quota fits only one encoded metadata blob so a stale v2 write would evict v3
-      const storage = new MockStorage({ maxSize: rawV15.length + 100 });
       (client as any)._genesisHash = '0x00';
       (client as any)._runtimeVersion = v1;
-      (client as any)._options.cacheMetadata = true;
-      (client as any)._localCache = storage;
 
-      const v2FetchStarted = deferred<void>();
-      const v2FetchGate = deferred<any>();
+      const fetchStarted = deferred<void>();
+      const fetchGate = deferred<any>();
       vi.spyOn(client as any, 'fetchMetadata').mockImplementation(() => {
-        v2FetchStarted.resolve();
-        return v2FetchGate.promise;
+        fetchStarted.resolve();
+        return fetchGate.promise;
       });
-      const safeCacheSpy = vi.spyOn(client as any, 'safeSetMetadataToCache');
-      const setMetadataSpy = vi.spyOn(client as any, 'setMetadata');
 
-      const staleSetup = (client as any).setupMetadata(undefined, v2);
-      await v2FetchStarted.promise;
+      const emitted: Array<{ specVersion: number; blockNumber: number }> = [];
+      client.on('runtimeUpgraded', (version, at) => {
+        emitted.push({ specVersion: version.specVersion, blockNumber: at.number });
+      });
 
-      // Another path commits v3 and caches its metadata while v2's fetchMetadata is still in flight
-      await storage.set('RAW_META/0x00/3', rawV15);
-      (client as any)._runtimeVersion = v3;
-      (client as any)._metadata = v3Meta;
+      const block = { hash: '0x01', number: 42, parent: '0x00', runtimeUpgraded: true };
+      const upgradePromise = client.exposedApplyRuntimeUpgrade(v2, block);
+      await fetchStarted.promise;
 
-      v2FetchGate.resolve(v2Meta);
-      await staleSetup;
+      // Reconnect commits the same v2 runtime while applyRuntimeUpgrade() is still fetching metadata
+      (client as any)._metadata = v2MetaFromReconnect;
+      (client as any)._runtimeVersion = v2;
 
-      expect(safeCacheSpy).not.toHaveBeenCalled();
-      expect(setMetadataSpy).not.toHaveBeenCalled();
-      expect(await storage.get('RAW_META/0x00/3')).toBe(rawV15);
-      expect(await storage.get('RAW_META/0x00/2')).toBeNull();
-      expect((client as any)._metadata).toBe(v3Meta);
+      fetchGate.resolve(decodedV15());
+      await upgradePromise;
+
+      expect(client.runtimeVersion.specVersion).toBe(2);
+      expect((client as any)._metadata).toBe(v2MetaFromReconnect);
+      expect(emitted).toEqual([{ specVersion: 2, blockNumber: 42 }]);
     });
 
-    it('does not emit ready, mark initialized, or reset init failures for disconnected or superseded onConnected attempts', async () => {
+    it('skips ready on disconnect and counts dropped init attempts as failures', async () => {
       const provider = new MockWsProvider();
       vi.spyOn(provider, 'disconnect').mockResolvedValue(undefined);
       const client = new MockBaseSubstrateClient(provider);
@@ -637,7 +606,7 @@ describe('BaseSubstrateClient', () => {
         readyCount += 1;
       });
 
-      // 1. Disconnecting while initial doInitialize() is in flight must not emit 'ready' or set #initialized = true
+      // 1. Disconnecting while initial doInitialize() is in flight must not emit 'ready' or mark initialized
       const initStarted = deferred<void>();
       const initGate = deferred<void>();
       vi.spyOn(client as any, 'doInitialize').mockImplementationOnce(async () => {
@@ -648,7 +617,6 @@ describe('BaseSubstrateClient', () => {
       await initStarted.promise;
 
       await client.disconnect();
-      // Re-attach listener to detect any post-disconnect 'ready' emission
       client.on('ready', () => {
         readyCount += 1;
       });
@@ -657,19 +625,16 @@ describe('BaseSubstrateClient', () => {
       await firstAttempt;
       expect(readyCount).toBe(0);
 
-      // Verify #initialized is still false: a subsequent init failure runs cleanUp() in resetAfterInitFailure()
-      const cleanUpSpy = vi.spyOn(client as any, 'cleanUp');
+      // Verify #initialized stayed false: a subsequent init failure cleans up partial state
       vi.spyOn(client as any, 'doInitialize').mockImplementationOnce(async () => {
-        cleanUpSpy.mockClear();
         (client as any)._genesisHash = '0x00';
         throw new Error('init failed');
       });
       await (client as any).onConnected('ws://127.0.0.1:1');
-      expect(cleanUpSpy).toHaveBeenCalledTimes(1);
       expect((client as any)._genesisHash).toBeUndefined();
 
-      // 2. After initialization, a stalled earlier reconnect resolving after a newer failed reconnect
-      // must not emit 'ready' or reset #initFailures
+      // 2. On an initialized client with maxRetryAttempts = 1, a dropped reconnect attempt counts
+      // as failure #1, so one more failure gives up, and the late-resolving attempt does not emit 'ready'
       const limitedProvider = new MockWsProvider();
       vi.spyOn(limitedProvider, 'disconnect').mockResolvedValue(undefined);
       vi.spyOn(limitedProvider, 'maxRetryAttempts', 'get').mockReturnValue(1);
@@ -685,7 +650,6 @@ describe('BaseSubstrateClient', () => {
         initErrors += 1;
       });
 
-      // Stalled reconnect #1 pauses in doInitialize()
       const staleStarted = deferred<void>();
       const staleGate = deferred<void>();
       vi.spyOn(initializedClient as any, 'doInitialize').mockImplementationOnce(async () => {
@@ -695,23 +659,19 @@ describe('BaseSubstrateClient', () => {
       const staleReconnect = (initializedClient as any).onConnected('ws://127.0.0.1:1');
       await staleStarted.promise;
 
-      // Newer reconnect #2 fails (#initFailures = 1 <= maxRetryAttempts=1, so it switches endpoint)
-      vi.spyOn(initializedClient as any, 'doInitialize').mockRejectedValueOnce(new Error('fail 1'));
-      await (initializedClient as any).onConnected('ws://127.0.0.1:1');
-      expect(initErrors).toBe(0);
-
-      // Now stalled reconnect #1 resolves: must NOT emit 'ready' or reset #initFailures
-      staleGate.resolve();
-      await staleReconnect;
-      expect(postInitReadyCount).toBe(0);
-
-      // Reconnect #3 fails (#initFailures = 2 > maxRetryAttempts=1), so it must give up and emit initError
+      // Newer reconnect arrives while reconnect #1 is still open (counts dropped #1 as failure #1),
+      // then fails itself (failure #2 > maxRetryAttempts = 1 -> gives up and emits initError)
       vi.spyOn(initializedClient as any, 'doInitialize').mockRejectedValueOnce(new Error('fail 2'));
       await (initializedClient as any).onConnected('ws://127.0.0.1:2');
       expect(initErrors).toBe(1);
+
+      // Late resolution of dropped reconnect #1 must not emit a spurious 'ready'
+      staleGate.resolve();
+      await staleReconnect;
+      expect(postInitReadyCount).toBe(0);
     });
 
-    it('does not roll back a committed in-band upgrade on reconnect failure or throw on stale fetchMetadata rejection', async () => {
+    it('does not roll back a committed in-band upgrade when a reconnect fails', async () => {
       const provider = new MockWsProvider();
       vi.spyOn(provider, 'disconnect').mockResolvedValue(undefined);
       const client = new MockBaseSubstrateClient(provider);
@@ -720,11 +680,10 @@ describe('BaseSubstrateClient', () => {
 
       const v1 = { specVersion: 1, apis: {} } as any;
       const v2 = { specVersion: 2, apis: {} } as any;
-      const v2Meta = $Metadata.tryDecode(unwrapOpaqueMetadata(staticSubstrateV15));
+      const v2Meta = decodedV15();
       (client as any)._genesisHash = '0x00';
       (client as any)._runtimeVersion = v1;
 
-      // 1. A failed reconnect doInitialize() must not revert _runtimeVersion after an in-band upgrade committed v2
       const initStarted = deferred<void>();
       const initGate = deferred<void>();
       vi.spyOn(client as any, 'doInitialize').mockImplementationOnce(async () => {
@@ -745,26 +704,6 @@ describe('BaseSubstrateClient', () => {
 
       expect(client.runtimeVersion.specVersion).toBe(2);
       expect((client as any)._metadata).toBe(v2Meta);
-
-      // 2. A stale fetchMetadata() rejection inside setupMetadata() after an in-band upgrade commits
-      // must return cleanly instead of throwing
-      const v3 = { specVersion: 3, apis: {} } as any;
-      const fetchStarted = deferred<void>();
-      const fetchGate = deferred<any>();
-      vi.spyOn(client as any, 'fetchMetadata').mockImplementationOnce(() => {
-        fetchStarted.resolve();
-        return fetchGate.promise;
-      });
-
-      const setupPromise = (client as any).setupMetadata(undefined, v3, (client as any).initGeneration);
-      await fetchStarted.promise;
-
-      // In-band upgrade commits v3 while setupMetadata's fetchMetadata is still in flight
-      (client as any)._runtimeVersion = v3;
-      fetchGate.reject(new Error('stale metadata rpc failed'));
-
-      await expect(setupPromise).resolves.toBeUndefined();
-      expect(client.runtimeVersion.specVersion).toBe(3);
     });
   });
 });

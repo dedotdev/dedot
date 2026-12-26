@@ -107,8 +107,7 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
-    const generation = this.initGeneration;
+  protected override async doInitialize(superseded: () => boolean) {
     // Determine if this is the first initialization
     const shouldInitialize = !this._genesisHash;
 
@@ -119,13 +118,10 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
         this.#getRuntimeVersion(),
         (await this.shouldPreloadMetadata()) ? this.fetchMetadata() : Promise.resolve(undefined),
       ]);
-      if (generation !== this.initGeneration) return;
+      if (superseded()) return;
 
       this._genesisHash = genesisHash;
-      this._runtimeVersion = runtimeVersion;
-
-      await this.setupMetadata(metadata, runtimeVersion, generation);
-      if (generation !== this.initGeneration) return;
+      if (!(await this.setupMetadata(metadata, runtimeVersion, superseded))) return;
 
       // Initialize block explorer
       this._blockExplorer = new LegacyBlockExplorer(this);
@@ -135,16 +131,10 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     } else {
       // Reconnect: Only fetch runtime version to check for changes
       const newRuntimeVersion = await this.#getRuntimeVersion();
-      if (generation !== this.initGeneration) return;
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
-        const prevRuntimeVersion = this._runtimeVersion;
-        await this.setupMetadata(undefined, newRuntimeVersion, generation);
-        if (generation !== this.initGeneration || this._runtimeVersion !== prevRuntimeVersion) return;
-
-        this._runtimeVersion = newRuntimeVersion;
-        this.doneRuntimeUpgrade();
+        await this.setupMetadata(undefined, newRuntimeVersion, superseded);
       }
     }
   }
@@ -207,33 +197,17 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     // Detect hasher if not provided by user
     // Here we assume that hasher method of a chain is less likely to be changed via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (this.#hasher || this.options.hasher) return this.#hasher || this.options.hasher;
-
-    // Try metadata first
-    let hasher = detectHasherFromMetadata(metadata);
-
-    // Fallback to block header detection
-    if (!hasher) {
-      try {
-        const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
-        const header: Header = await this.rpc.chain_getHeader(hash);
-        if (header) {
-          hasher = detectHasherFromHeader(header, hash);
-        }
-      } catch {
-        // Ignore errors in fallback detection
-      }
-    }
-
-    return hasher;
+    return this.options.hasher ?? (this.#hasher ??= detectHasherFromMetadata(metadata) ?? (await this.#hasherFromHeader()));
   }
 
-  protected override async setMetadata(metadata: Metadata, hasher?: HashFn) {
-    if (!this.#hasher && hasher && hasher !== this.options.hasher) {
-      this.#hasher = hasher;
+  async #hasherFromHeader(): Promise<HashFn | undefined> {
+    try {
+      const hash: BlockHash = await this.rpc.chain_getFinalizedHead();
+      const header: Header = await this.rpc.chain_getHeader(hash);
+      if (header) return detectHasherFromHeader(header, hash);
+    } catch {
+      // Ignore errors in fallback detection
     }
-
-    await super.setMetadata(metadata, this.#hasher || this.options.hasher);
   }
 
   #subscribeHealth() {

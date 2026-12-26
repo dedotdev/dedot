@@ -121,7 +121,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
     return this._txBroadcaster;
   }
 
-  async #refreshSupportedMethods(generation: number) {
+  async #refreshSupportedMethods() {
     let rpcMethods: string[];
     try {
       rpcMethods = (await this.rpc.rpc_methods()).methods;
@@ -130,23 +130,15 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
       return;
     }
 
-    if (generation !== this.initGeneration) return;
-
     const archive = new Archive(this, { rpcMethods });
-    const archiveSupported = await archive.supported();
-    if (generation !== this.initGeneration) return;
-
-    this._archive = archiveSupported ? archive : undefined;
+    this._archive = (await archive.supported()) ? archive : undefined;
     if (this._archive) {
       this.chainHead.withArchive(this._archive);
     } else {
       this.chainHead.clearArchive();
     }
 
-    const txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
-    if (generation !== this.initGeneration) return;
-
-    this._txBroadcaster = txBroadcaster ?? this._txBroadcaster;
+    this._txBroadcaster = (await this.#initializeTxBroadcaster(rpcMethods)) ?? this._txBroadcaster;
   }
 
   async #initializeTxBroadcaster(rpcMethods: string[]): Promise<TxBroadcaster | undefined> {
@@ -160,13 +152,12 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   /**
    * Initialize APIs before usage
    */
-  protected override async doInitialize() {
-    const generation = this.initGeneration;
+  protected override async doInitialize(superseded: () => boolean) {
     const shouldInitialize = !this._genesisHash;
 
     if (shouldInitialize) {
       const rpcMethods: string[] = (await this.rpc.rpc_methods()).methods;
-      if (generation !== this.initGeneration) return;
+      if (superseded()) return;
 
       if (!rpcMethods.some((m) => m.startsWith('chainHead_'))) {
         throw new JsonRpcV2NotSupportedError(
@@ -184,52 +175,32 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
 
       // Set up ChainHead with Archive fallback only if Archive is supported
       if (await archive.supported()) {
-        if (generation !== this.initGeneration) return;
         this._archive = archive;
         this._chainHead.withArchive(archive);
       }
 
-      const txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
-      if (generation !== this.initGeneration) return;
-
-      this._txBroadcaster = txBroadcaster;
+      this._txBroadcaster = await this.#initializeTxBroadcaster(rpcMethods);
       this._blockExplorer = new V2BlockExplorer(this);
     } else {
       // Reconnected, possibly to a different node: what it supports can differ (e.g: an
       // endpoint without archive_*), so look again instead of relying on the previous node
-      await this.#refreshSupportedMethods(generation);
-      if (generation !== this.initGeneration) return;
+      await this.#refreshSupportedMethods();
     }
 
     // Fetching node information
-    if (shouldInitialize) {
-      let [_, genesisHash] = await Promise.all([
-        this.chainHead.follow(true),
-        this.chainSpec.genesisHash().catch(() => undefined),
-      ]);
-      if (generation !== this.initGeneration) return;
-
-      const resolvedGenesisHash = genesisHash || (await this.#getGenesisHashFallback());
-      if (generation !== this.initGeneration) return;
-
-      this._genesisHash = resolvedGenesisHash;
-    } else {
-      await this.chainHead.follow(true);
-      if (generation !== this.initGeneration) return;
-    }
+    let [_, genesisHash] = await Promise.all([
+      this.chainHead.follow(true),
+      shouldInitialize ? this.chainSpec.genesisHash().catch(() => undefined) : this._genesisHash,
+    ]);
+    genesisHash ||= await this.#getGenesisHashFallback();
 
     const newBestRuntime = await this.chainHead.bestRuntimeVersion();
-    if (generation !== this.initGeneration) return;
+    if (superseded()) return;
 
-    if (!this._runtimeVersion || newBestRuntime.specVersion !== this._runtimeVersion.specVersion) {
-      const prevRuntimeVersion = this._runtimeVersion;
-      await this.setupMetadata(undefined, newBestRuntime, generation);
-      if (generation !== this.initGeneration) return;
-
-      if (this._runtimeVersion === prevRuntimeVersion) {
-        this._runtimeVersion = newBestRuntime;
-        this.doneRuntimeUpgrade();
-      }
+    this._genesisHash = genesisHash;
+    if (newBestRuntime.specVersion !== this._runtimeVersion?.specVersion) {
+      await this.setupMetadata(undefined, newBestRuntime, superseded);
+      if (superseded()) return;
     }
 
     if (shouldInitialize) {
@@ -304,17 +275,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   protected override async detectHasher(): Promise<HashFn | undefined> {
     // Here we assume that hasher method of a chain is less likely to change via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    if (this.#hasher || this.options.hasher) return this.#hasher || this.options.hasher;
-
-    return await this.chainHead.hasher();
-  }
-
-  protected override async setMetadata(metadata: Metadata, hasher?: HashFn) {
-    if (!this.#hasher && hasher && hasher !== this.options.hasher) {
-      this.#hasher = hasher;
-    }
-
-    await super.setMetadata(metadata, this.#hasher || this.options.hasher);
+    return this.options.hasher ?? (this.#hasher ??= await this.chainHead.hasher());
   }
 
   #subscribeStalingDetection() {
@@ -329,7 +290,7 @@ export class V2Client<ChainApi extends GenericSubstrateApi = SubstrateApi> // pr
   }
 
   protected override async beforeDisconnect(): Promise<void> {
-    await this.chainHead.unfollow();
+    await this._chainHead?.unfollow();
   }
 
   protected override cleanUp() {
