@@ -40,11 +40,16 @@ describe.each(CLIENT_KINDS)('runtime upgrades (%s client)', (kind) => {
     // Concurrent app traffic runs continuously during the failing + retrying upgrade
     let querying = true;
     let queryOk = 0;
+    const trafficErrors: unknown[] = [];
     const traffic = (async () => {
       while (querying) {
-        const blockNum = await probe(client);
-        expect(blockNum).toBeGreaterThan(0);
-        queryOk += 1;
+        try {
+          const blockNum = await probe(client);
+          expect(blockNum).toBeGreaterThan(0);
+          queryOk += 1;
+        } catch (err) {
+          trafficErrors.push(err);
+        }
         await sleep(500);
       }
     })();
@@ -60,8 +65,10 @@ describe.each(CLIENT_KINDS)('runtime upgrades (%s client)', (kind) => {
       await waitUntil(() => upgradedSpecs.includes(initialSpec + 1), 60_000, `${kind} runtimeUpgraded after retry`);
     } finally {
       querying = false;
-      await traffic.catch(() => {});
+      await traffic;
     }
+
+    expect(trafficErrors).toEqual([]);
 
     expect(upgradedSpecs).toEqual([initialSpec + 1]);
     expect(client.runtimeVersion.specVersion).toBe(initialSpec + 1);
@@ -161,11 +168,15 @@ describe.each(CLIENT_KINDS)('runtime upgrades (%s client)', (kind) => {
     current.injectRuntimeUpgrade({ specBump: 1, failMetadataChecks: 5 });
     await waitUntil(() => current.upgradeStats.metadataErrors >= 1, 45_000, `${kind} first metadata failure`);
 
-    const pendingVersion = client.getRuntimeVersion();
+    const versionOutcomePromise = settlesWithin(
+      client.getRuntimeVersion(),
+      15_000,
+      `${kind} pending getRuntimeVersion`,
+    );
     const disconnected = await settlesWithin(client.disconnect(), 10_000, `${kind} disconnect mid-upgrade`);
     expect(disconnected.ok).toBe(true);
 
-    const versionOutcome = await settlesWithin(pendingVersion, 5_000, `${kind} pending getRuntimeVersion`);
+    const versionOutcome = await versionOutcomePromise;
     expect(versionOutcome.ok).toBe(false);
 
     await expectNoLeftovers(proxies);

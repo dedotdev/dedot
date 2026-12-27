@@ -181,6 +181,77 @@ describe('ChainHead', () => {
       await expect(gettingBest).rejects.toThrow('Disconnected while waiting for the connection to come back');
     });
 
+    it('rejects in-flight started operations on abortReconnection instead of hanging forever', async () => {
+      Object.defineProperty(provider, 'retryEnabled', { value: true });
+      notifyInitializedEvent();
+      await chainHead.follow();
+
+      provider.setRpcRequest('chainHead_v1_call', () => ({ result: 'started', operationId: 'op-abort' }));
+      const callPromise = chainHead.call('Metadata_metadata', '0x');
+      await vi.waitFor(() => expect(providerSend).toHaveBeenCalledWith('chainHead_v1_call', expect.anything()));
+
+      provider.setStatus('disconnected');
+      chainHead.abortReconnection();
+      await expect(callPromise).rejects.toThrow('Disconnected while waiting for the connection to come back');
+    });
+
+    it('recovers or rejects in-flight started operations when a reconnect initializes a new follow', async () => {
+      Object.defineProperty(provider, 'retryEnabled', { value: true });
+      notifyInitializedEvent();
+      await chainHead.follow();
+
+      const oldBlockHash = await chainHead.bestHash();
+      let callCount = 0;
+      provider.setRpcRequest('chainHead_v1_call', () => {
+        callCount += 1;
+        return { result: 'started', operationId: `op-reconnect-${callCount}` };
+      });
+
+      // One call pinned to the old block hash (must fail cleanly), one targeting current best (must retry)
+      const pinnedCall = chainHead.call('Metadata_metadata', '0x', oldBlockHash).then(
+        () => null,
+        (err) => err,
+      );
+      const bestCall = chainHead.call('Metadata_metadata', '0x');
+      await vi.waitFor(() => expect(callCount).toBe(2));
+
+      // Connection drops and reconnects with a fresh finalized block hash
+      provider.setStatus('disconnected');
+      const newSubId = 'reconnected-sub';
+      const newBlockHash = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const zeroHash = '0x0000000000000000000000000000000000000000000000000000000000000000';
+      const newHeaderHex = u8aToHex(
+        $Header.tryEncode({
+          parentHash: zeroHash,
+          number: 20,
+          stateRoot: zeroHash,
+          extrinsicsRoot: zeroHash,
+          digest: { logs: [] },
+        }),
+      );
+      provider.setRpcRequest('chainHead_v1_follow', () => newSubId);
+      provider.setRpcRequest('chainHead_v1_header', () => newHeaderHex);
+
+      const refollowing = chainHead.follow(true);
+      await vi.waitFor(() => expect(providerSubscribe).toHaveBeenCalledTimes(2));
+      provider.notify(newSubId, {
+        ...simulator.initializedEvent,
+        finalizedBlockHashes: [newBlockHash],
+      });
+      await refollowing;
+
+      expect(await pinnedCall).toBeInstanceOf(ChainHeadBlockNotPinnedError);
+
+      await vi.waitFor(() => expect(callCount).toBe(3));
+      provider.notify(newSubId, {
+        event: 'operationCallDone',
+        operationId: 'op-reconnect-3',
+        output: '0x1234',
+      } as OperationCallDone);
+      await expect(bestCall).resolves.toBe('0x1234');
+      await chainHead.unfollow();
+    });
+
     it.each([1, 2])('replays a disconnected operation only once after %i early stops', async (stopCount) => {
       notifyInitializedEvent();
       await chainHead.follow();

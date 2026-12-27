@@ -1,7 +1,7 @@
 import { BlockInfo, DedotClient, SubstrateRuntimeVersion, WsProvider } from 'dedot';
 import { blake2AsHex, u8aToHex } from 'dedot/utils';
 import fs from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { devPairs } from '../utils';
 
 const ENDPOINT = process.env.RUNTIME_UPGRADE_ENDPOINT || 'ws://127.0.0.1:9966';
@@ -11,18 +11,6 @@ interface UpgradeEvent {
   runtimeVersion: SubstrateRuntimeVersion;
   block: BlockInfo;
 }
-
-const waitForNextUpgrade = (client: DedotClient, timeoutMs = 30_000): Promise<UpgradeEvent> =>
-  new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`Timed out waiting for runtimeUpgraded on ${client.rpcVersion} client`)),
-      timeoutMs,
-    );
-    client.once('runtimeUpgraded', (runtimeVersion, block) => {
-      clearTimeout(timer);
-      resolve({ runtimeVersion, block });
-    });
-  });
 
 describe.skipIf(!WASM_PATH)('Real On-Chain WASM Runtime Upgrade', () => {
   const { alice, bob } = devPairs();
@@ -79,9 +67,6 @@ describe.skipIf(!WASM_PATH)('Real On-Chain WASM Runtime Upgrade', () => {
       legacyUpgrades.push({ runtimeVersion, block });
     });
 
-    const v2UpgradedPromise = waitForNextUpgrade(v2Client);
-    const legacyUpgradedPromise = waitForNextUpgrade(legacyClient);
-
     // Keep live storage queries running across the upgrade boundary on both clients
     let querying = true;
     const queryErrors: unknown[] = [];
@@ -118,7 +103,16 @@ describe.skipIf(!WASM_PATH)('Real On-Chain WASM Runtime Upgrade', () => {
       expect(applyEvents).toContain('System.ExtrinsicSuccess');
 
       // 3. Both V2 and Legacy must detect the real runtime upgrade and rebuild metadata/registry
-      const [v2Event, legacyEvent] = await Promise.all([v2UpgradedPromise, legacyUpgradedPromise]);
+      await vi.waitFor(
+        () => {
+          expect(v2Upgrades.length).toBeGreaterThanOrEqual(1);
+          expect(legacyUpgrades.length).toBeGreaterThanOrEqual(1);
+        },
+        { timeout: 30_000, interval: 100 },
+      );
+
+      const v2Event = v2Upgrades[0];
+      const legacyEvent = legacyUpgrades[0];
 
       const upgradedSpecVersion = v2Event.runtimeVersion.specVersion;
       expect(upgradedSpecVersion).toBeGreaterThan(initialSpecVersion);
@@ -171,7 +165,9 @@ describe.skipIf(!WASM_PATH)('Real On-Chain WASM Runtime Upgrade', () => {
       expect(await v2AtOld.query.system.number()).toBeLessThan(v2Event.block.number);
       expect(await legacyAtOld.query.system.number()).toBeLessThan(legacyEvent.block.number);
 
-      // 7. No duplicate `runtimeUpgraded` emissions on subsequent blocks
+      // 7. Stop background reads and assert zero query errors + no duplicate emissions
+      querying = false;
+      await backgroundReads;
       expect(v2Upgrades).toHaveLength(1);
       expect(legacyUpgrades).toHaveLength(1);
       expect(queryErrors).toEqual([]);

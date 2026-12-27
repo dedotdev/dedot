@@ -1,9 +1,12 @@
-import { $Metadata, unwrapOpaqueMetadata } from '@dedot/codecs';
+import { $Metadata, PortableRegistry, unwrapOpaqueMetadata } from '@dedot/codecs';
+import { westendMetadataV16 } from '@dedot/codecs/metadata/__tests__/shared.js';
 import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { type JsonRpcProvider, MaxRetryAttemptedError, WsProvider } from '@dedot/providers';
 import { type IStorage } from '@dedot/storage';
 import { deferred, JsonRpcV2NotSupportedError } from '@dedot/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RuntimeApiExecutor } from '../../executor/RuntimeApiExecutor.js';
+import { newProxyChain } from '../../proxychain.js';
 import { BaseSubstrateClient } from '../BaseSubstrateClient.js';
 import MockProvider from './MockProvider.js';
 
@@ -704,6 +707,32 @@ describe('BaseSubstrateClient', () => {
 
       expect(client.runtimeVersion.specVersion).toBe(2);
       expect((client as any)._metadata).toBe(v2Meta);
+    });
+
+    it('RuntimeApiExecutor decodes an in-flight call with its snapshotted registry across a metadata swap', async () => {
+      const provider = new MockProvider();
+      const gate = deferred<string>();
+      provider.setRpcRequest('state_call', () => gate.promise);
+
+      const client = new MockBaseSubstrateClient(provider);
+      await client.connect();
+
+      const v15Meta = decodedV15();
+      const v16Meta = $Metadata.tryDecode(westendMetadataV16);
+      (client as any)._metadata = v15Meta;
+      (client as any)._registry = new PortableRegistry(v15Meta.latest);
+      (client as any)._runtimeVersion = { specVersion: 1, apis: { '0x37e397fc7c91f5e4': 2 } };
+
+      const call = newProxyChain({ executor: new RuntimeApiExecutor(client as any) }) as any;
+      const inFlight = call.metadata.metadataVersions();
+
+      // Swap client.registry to Westend V16 (completely different typeId table) before state_call resolves
+      (client as any)._metadata = v16Meta;
+      (client as any)._registry = new PortableRegistry(v16Meta.latest);
+      (client as any)._runtimeVersion = { specVersion: 2, apis: { '0x37e397fc7c91f5e4': 2 } };
+
+      gate.resolve('0x0410000000'); // Vec<u32> = [16]
+      await expect(inFlight).resolves.toEqual([16]);
     });
   });
 });

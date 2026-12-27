@@ -1,6 +1,13 @@
 import { BlockHash, type Extrinsic, Hash, Header, Metadata, PortableRegistry } from '@dedot/codecs';
 import type { JsonRpcProvider } from '@dedot/providers';
-import { Callback, ChainSubmittableExtrinsic, GenericSubstrateApi, IRuntimeTxCall, ISubmittableResult, TxUnsub } from '@dedot/types';
+import {
+  Callback,
+  ChainSubmittableExtrinsic,
+  GenericSubstrateApi,
+  IRuntimeTxCall,
+  ISubmittableResult,
+  TxUnsub,
+} from '@dedot/types';
 import { ChainProperties } from '@dedot/types/json-rpc';
 import { assert, HashFn, HexString, noop } from '@dedot/utils';
 import type { SubstrateApi } from '../chaintypes/index.js';
@@ -131,10 +138,13 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     } else {
       // Reconnect: Only fetch runtime version to check for changes
       const newRuntimeVersion = await this.#getRuntimeVersion();
+      if (superseded()) return;
 
       // Only fetch metadata if spec version has changed
       if (newRuntimeVersion.specVersion !== this._runtimeVersion?.specVersion) {
         await this.setupMetadata(undefined, newRuntimeVersion, superseded);
+      } else {
+        this.doneRuntimeUpgrade();
       }
     }
   }
@@ -197,7 +207,9 @@ export class LegacyClient<ChainApi extends GenericSubstrateApi = SubstrateApi> /
     // Detect hasher if not provided by user
     // Here we assume that hasher method of a chain is less likely to be changed via runtime upgrades
     // So for now, we only need to detect it in initial connection and reuse it later
-    return this.options.hasher ?? (this.#hasher ??= detectHasherFromMetadata(metadata) ?? (await this.#hasherFromHeader()));
+    return (
+      this.options.hasher ?? (this.#hasher ??= detectHasherFromMetadata(metadata) ?? (await this.#hasherFromHeader()))
+    );
   }
 
   async #hasherFromHeader(): Promise<HashFn | undefined> {

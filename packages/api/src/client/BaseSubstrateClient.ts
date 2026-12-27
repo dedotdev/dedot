@@ -167,6 +167,7 @@ export abstract class BaseSubstrateClient<
 
     if (!metadata) {
       metadata = await this.fetchMetadata(undefined, runtimeVersion);
+      if (superseded()) return false;
       shouldUpdateCache = !!this._options.cacheMetadata;
     }
 

@@ -588,6 +588,9 @@ describe('Runtime upgrades over real WsProvider', () => {
           return '0x';
         }
         case 'state_getMetadata':
+          if (peer.failMetadata) {
+            throw new JsonRpcError(-32000, 'Metadata is not available');
+          }
           return peer.useV16 ? westendMetadataV16 : staticSubstrateV15;
         case 'chain_subscribeNewHeads': {
           subSeq += 1;
@@ -707,7 +710,11 @@ describe('Runtime upgrades over real WsProvider', () => {
 
           if (fn === 'Metadata_metadata_at_version') {
             peer.metadataCalls += 1;
-            peer.onMetadataStarted?.();
+            // Notify after `{ result: 'started', operationId }` is delivered to ChainHead's `#handlers`
+            if (peer.onMetadataStarted) {
+              const notify = peer.onMetadataStarted;
+              setTimeout(() => notify(), 5);
+            }
 
             if (peer.stopOnMetadata) {
               peer.stopOnMetadata = false;
@@ -1100,14 +1107,12 @@ describe('Runtime upgrades over real WsProvider', () => {
     const peerA: LegacyPeerState = {
       specVersion: 1,
       useV16: false,
-      failMetadata: true,
+      failMetadata: false,
       runtimeVersionCalls: 0,
       metadataCalls: 0,
     };
     const { respond, pushHead } = createLegacyResponder({ [GOOD]: peerA });
     const provider = new FakeWsProvider({ endpoint: GOOD, retryDelayMs: 20 }, respond);
-    // Allow initial connect to succeed before enabling failMetadata
-    peerA.failMetadata = false;
     const client = trackClient(await LegacyClient.new({ provider, cacheMetadata: false, stalingDetectionTimeout: 0 }));
     await waitForLegacySub(peerA);
 
@@ -1138,7 +1143,7 @@ describe('Runtime upgrades over real WsProvider', () => {
 
   it('V2Client: mid-upgrade TCP reset fails over to Peer B (already on v2) without hanging or corrupting state', async () => {
     trackUnhandled();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(Math, 'random').mockReturnValue(0);
 
     const metaHeld = deferred<void>();
@@ -1175,12 +1180,88 @@ describe('Runtime upgrades over real WsProvider', () => {
     await metaHeld.promise;
 
     const pendingVersion = client.getRuntimeVersion();
+    const readyOnB = new Promise<void>((r) => client.once('ready', () => r()));
 
     // Socket to Peer A drops mid-fetch -> WsProvider fails over to Peer B (already on v2 / V16)
     peerA.activeSocket!.drop();
+    await readyOnB;
 
     const resolved = await pendingVersion;
     expect(resolved.specVersion).toBe(2);
+    expect(client.runtimeVersion.specVersion).toBe(2);
+    expect(client.metadata.version).toBe('V16');
+
+    // Wait for the aborted Peer A upgrade check to unwind before pushing v3 on Peer B
+    await vi.waitFor(() => expect(warnSpy).toHaveBeenCalled());
+
+    // Subsequent upgrade on Peer B must still work (proving subscribeRuntimeUpgrades did not wedge)
+    const upgraded: number[] = [];
+    client.on('runtimeUpgraded', (v) => upgraded.push(v.specVersion));
+    peerB.specVersion = 3;
+    pushV2Block(peerB, 12, { parentHash: peerB.finalizedHash, newSpecVersion: 3 });
+
+    await vi.waitFor(() => expect(upgraded).toEqual([3]));
+    expect(client.runtimeVersion.specVersion).toBe(3);
+  }, 5_000);
+
+  it('V2Client: mid-upgrade TCP reset to lagging v1 peer never corrupts metadata and upgrades once peer catches up', async () => {
+    trackUnhandled();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+
+    const metaHeld = deferred<void>();
+    const peerA: V2PeerState = {
+      specVersion: 1,
+      useV16: false,
+      headersByHash: new Map(),
+      finalizedHash: GENESIS_HASH,
+      metadataCalls: 0,
+      followCalls: 0,
+    };
+    const peerB: V2PeerState = {
+      specVersion: 1,
+      useV16: false,
+      headersByHash: new Map(),
+      finalizedHash: GENESIS_HASH,
+      metadataCalls: 0,
+      followCalls: 0,
+    };
+    const { respond, pushV2Block } = createV2Responder({ [BAD_1]: peerA, [GOOD]: peerB });
+    const provider = new FakeWsProvider({ endpoint: [BAD_1, GOOD], retryDelayMs: 10 }, respond);
+    const client = trackClient(await V2Client.new({ provider, cacheMetadata: false, stalingDetectionTimeout: 0 }));
+
+    const upgraded: number[] = [];
+    client.on('runtimeUpgraded', (v) => upgraded.push(v.specVersion));
+
+    // Peer A announces v2 and holds Metadata_metadata_at_version after `{ result: 'started', operationId }`
+    peerA.specVersion = 2;
+    peerA.useV16 = true;
+    peerA.holdMetadata = true;
+    peerA.onMetadataStarted = () => metaHeld.resolve();
+
+    pushV2Block(peerA, 11, { newSpecVersion: 2 });
+    await metaHeld.promise;
+
+    const pendingVersion = client.getRuntimeVersion();
+    const readyOnB = new Promise<void>((r) => client.once('ready', () => r()));
+
+    // Drop Peer A -> fails over to lagging Peer B (still on v1 / V15)
+    peerA.activeSocket!.drop();
+    await readyOnB;
+
+    // Must settle cleanly on v1 without mis-applying v1 metadata under v2
+    const resolved = await pendingVersion;
+    expect(resolved.specVersion).toBe(1);
+    expect(client.runtimeVersion.specVersion).toBe(1);
+    expect(client.metadata.version).toBe('V15');
+    expect(upgraded).toEqual([]);
+
+    // Once Peer B catches up and enacts v2, V2Client must still detect and commit v2 / V16
+    peerB.specVersion = 2;
+    peerB.useV16 = true;
+    pushV2Block(peerB, 12, { parentHash: peerB.finalizedHash, newSpecVersion: 2 });
+
+    await vi.waitFor(() => expect(upgraded).toEqual([2]));
     expect(client.runtimeVersion.specVersion).toBe(2);
     expect(client.metadata.version).toBe('V16');
   }, 5_000);
