@@ -1,6 +1,7 @@
 import { SubstrateRuntimeVersion } from '@dedot/api';
 import { fakeSigner } from '@dedot/api/extrinsic/submittable/fakeSigner';
 import { $RuntimeVersion, type RuntimeVersion, unwrapOpaqueMetadata } from '@dedot/codecs';
+import { westendMetadataV16 } from '@dedot/codecs/metadata/__tests__/shared.js';
 import staticSubstrateV15 from '@dedot/codecs/metadata/__tests__/substrate-v15-hex.js';
 import { WsProvider } from '@dedot/providers';
 import type { AnyShape } from '@dedot/shape';
@@ -11,6 +12,7 @@ import {
   MethodResponse,
   OperationBodyDone,
   OperationCallDone,
+  OperationError,
   OperationStorageDone,
   OperationStorageItems,
 } from '@dedot/types/json-rpc';
@@ -23,6 +25,7 @@ import {
   stringCamelCase,
   stringPascalCase,
   u8aToHex,
+  waitFor,
 } from '@dedot/utils';
 import { MockInstance } from '@vitest/spy';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
@@ -33,6 +36,7 @@ import MockProvider from './MockProvider.js';
 
 const prefixedMetadataV15 = staticSubstrateV15;
 const rawMetadataV15 = unwrapOpaqueMetadata(staticSubstrateV15);
+const prefixedMetadataV16 = u8aToHex($.Option($.uint8Array).tryEncode(hexToU8a(westendMetadataV16)));
 
 describe(
   'V2Client',
@@ -1255,6 +1259,422 @@ describe(
               'Metadata_metadata_at_version',
               '0x10000000',
             ]);
+          });
+
+          describe('runtime upgrade check fails', () => {
+            let unhandled: unknown[];
+            const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+            beforeEach(() => {
+              unhandled = [];
+              process.on('unhandledRejection', onUnhandled);
+            });
+
+            afterEach(() => {
+              process.off('unhandledRejection', onUnhandled);
+            });
+
+            it('should retry on the next best block if fetching the new metadata fails', async () => {
+              const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+              const originalRuntime = api.runtimeVersion;
+
+              let metadataAvailable = false;
+              let versionCalls = 0;
+              let counter = 1;
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    versionCalls += 1;
+                    // Return supported versions so Metadata_metadata_at_version & Metadata_metadata are exercised
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: '0x040f000000', // [15]
+                    } as OperationCallDone);
+                  } else if (!metadataAvailable) {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationError',
+                      error: 'Metadata is not available',
+                    } as OperationError);
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              const upgradedAt: number[] = [];
+              api.on('runtimeUpgraded', (_, at) => {
+                upgradedAt.push(at.number);
+              });
+
+              simulator.notify(simulator.nextBestBlock());
+              const upgradeBlock = simulator.nextNewBlock({ withRuntime: true });
+              simulator.notify(upgradeBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledTimes(1));
+
+              expect(unhandled).toEqual([]);
+              expect(versionCalls).toBe(1);
+              // V2Client must not fall back to legacy state_getMetadata
+              expect(providerSend).not.toHaveBeenCalledWith('state_getMetadata', expect.anything());
+              // Runtime version stayed on the old version while metadata failed
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+              // Upgrade is still pending, getRuntimeVersion() waits for it
+              let resolvedVersion: SubstrateRuntimeVersion | undefined;
+              const pending = api.getRuntimeVersion().then((v) => (resolvedVersion = v));
+              await waitFor(20);
+              expect(resolvedVersion).toBeUndefined();
+
+              // Next best block carries the same upgraded runtime and retries cleanly
+              metadataAvailable = true;
+              const nextBlock = simulator.nextNewBlock();
+              simulator.notify(nextBlock);
+              simulator.notify(simulator.nextBestBlock());
+
+              await pending;
+              expect(versionCalls).toBe(2);
+              expect(resolvedVersion?.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(upgradedAt).toHaveLength(1);
+            });
+
+            it('should serialize concurrent bestBlock events while a runtime upgrade is in progress', async () => {
+              const originalRuntime = api.runtimeVersion;
+              let versionCalls = 0;
+              let pendingVersionsOpId: string | undefined;
+              let counter = 1;
+
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    versionCalls += 1;
+                    pendingVersionsOpId = opId;
+                    // Hold the first Metadata_metadata_versions call open until manually released
+                  } else {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              const upgraded = new Promise<SubstrateRuntimeVersion>((resolve) => {
+                api.once('runtimeUpgraded', (version) => resolve(version));
+              });
+
+              simulator.notify(simulator.nextBestBlock());
+              simulator.notify(simulator.nextNewBlock({ withRuntime: true }));
+              simulator.notify(simulator.nextBestBlock());
+
+              await vi.waitFor(() => expect(versionCalls).toBe(1));
+              // _runtimeVersion must not be pre-mutated before metadata is fetched
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion);
+
+              // Another bestBlock with the upgraded runtime arrives while the first check is in flight
+              simulator.notify(simulator.nextNewBlock());
+              simulator.notify(simulator.nextBestBlock());
+              await waitFor(20);
+
+              expect(versionCalls).toBe(1);
+
+              // Release the held Metadata_metadata_versions call
+              simulator.notify({
+                operationId: pendingVersionsOpId!,
+                event: 'operationCallDone',
+                output: '0x040f000000', // [15]
+              } as OperationCallDone);
+
+              const upgradedVersion = await upgraded;
+              expect(upgradedVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(api.runtimeVersion.specVersion).toEqual(originalRuntime.specVersion + 1);
+              expect(versionCalls).toBe(1);
+              expect(unhandled).toEqual([]);
+            });
+
+            const createGatedCacheStorage = (onGet: (k: string) => Promise<string | null>) => ({
+              get: onGet,
+              set: async (_k: string, v: string) => v,
+              remove: async () => {},
+              clear: async () => {},
+              length: async () => 1,
+              keys: async () => ['RAW_META/0x00/1'],
+            });
+
+            it('should not pre-mutate _runtimeVersion or overwrite metadata when a stalled reconnect resolves after a newer reconnect', async () => {
+              api.chainHead.clearCache();
+              const originalRuntime = api.runtimeVersion;
+              const v2Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 1 };
+              const v3Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 2 };
+
+              let bestRuntimeCalls = 0;
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockImplementation(async () => {
+                bestRuntimeCalls += 1;
+                return (bestRuntimeCalls === 1 ? v2Runtime : v3Runtime) as any;
+              });
+
+              let counter = 1;
+              let firstVersionOpId: string | undefined;
+
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    if (!firstVersionOpId) {
+                      firstVersionOpId = opId;
+                    } else {
+                      simulator.notify({
+                        operationId: opId,
+                        event: 'operationCallDone',
+                        output: '0x0410000000',
+                      } as OperationCallDone);
+                    }
+                  } else if (fnName === 'Metadata_metadata_at_version') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: params[3] === '0x10000000' ? prefixedMetadataV16 : prefixedMetadataV15,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              // Reconnect #1 stalls fetching v2 metadata; _runtimeVersion must stay at v1
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await vi.waitFor(() => expect(firstVersionOpId).toBeDefined());
+              expect(api.runtimeVersion.specVersion).toBe(originalRuntime.specVersion);
+
+              let readyCount = 0;
+              api.on('ready', () => {
+                readyCount += 1;
+              });
+              const ready = new Promise<void>((resolve) => api.once('ready', () => resolve()));
+
+              // Reconnect #2 advances client to v3 with V16 metadata
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await ready;
+
+              expect(api.runtimeVersion.specVersion).toBe(v3Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(readyCount).toBe(1);
+
+              // Releasing stalled reconnect #1 (V15) must not overwrite V16 or emit a spurious 'ready'
+              simulator.notify({
+                operationId: firstVersionOpId!,
+                event: 'operationCallDone',
+                output: '0x040f000000',
+              } as OperationCallDone);
+              await waitFor(30);
+
+              expect(api.runtimeVersion.specVersion).toBe(v3Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(readyCount).toBe(1);
+              expect(unhandled).toEqual([]);
+            });
+
+            it('should not emit ready or repopulate metadata when disconnect() runs during initial setupMetadata', async () => {
+              const initProvider = new MockProvider();
+              const initSimulator = newChainHeadSimulator({ provider: initProvider });
+              initSimulator.notify(initSimulator.initializedEvent);
+              initSimulator.notify(initSimulator.nextNewBlock());
+              initSimulator.notify(initSimulator.nextNewBlock());
+
+              const cacheGetStarted = deferred<void>();
+              const cacheGetGate = deferred<string | null>();
+              const cacheStorage = createGatedCacheStorage(async () => {
+                cacheGetStarted.resolve();
+                return cacheGetGate.promise;
+              });
+
+              const client = new V2Client({ provider: initProvider, cacheMetadata: true, cacheStorage });
+              const fetchMetadataSpy = vi.spyOn(client as any, 'fetchMetadata');
+
+              let readyCount = 0;
+              client.on('ready', () => (readyCount += 1));
+
+              const connectPromise = client.connect();
+              await cacheGetStarted.promise;
+
+              await client.disconnect();
+              client.on('ready', () => (readyCount += 1));
+
+              cacheGetGate.resolve(rawMetadataV15);
+              await waitFor(30);
+
+              expect(readyCount).toBe(0);
+              expect(fetchMetadataSpy).not.toHaveBeenCalled();
+              expect((client as any)._metadata).toBeUndefined();
+              expect((client as any)._runtimeVersion).toBeUndefined();
+              expect((client as any)._genesisHash).toBeUndefined();
+              expect(unhandled).toEqual([]);
+              expect(connectPromise).toBeInstanceOf(Promise);
+              await initSimulator.cleanup();
+            });
+
+            it('should still emit ready on reconnect when an in-band runtime upgrade commits first on the same connection', async () => {
+              api.chainHead.clearCache();
+              const originalRuntime = api.runtimeVersion;
+              const v2Runtime = { ...mockedRuntime, specVersion: originalRuntime.specVersion + 1 };
+
+              const cacheGetStarted = deferred<void>();
+              const cacheGetGate = deferred<string | null>();
+              const cacheStorage = createGatedCacheStorage(async () => {
+                cacheGetStarted.resolve();
+                return cacheGetGate.promise;
+              });
+
+              (api as any)._options.cacheMetadata = true;
+              (api as any)._options.cacheStorage = cacheStorage;
+              (api as any)._localCache = cacheStorage;
+
+              let counter = 1;
+              provider.setRpcRequests({
+                chainHead_v1_call: (params: any[]) => {
+                  counter += 1;
+                  const opId = `call${counter}`;
+                  const fnName = params[2];
+
+                  if (fnName === 'Metadata_metadata_versions') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: '0x0410000000',
+                    } as OperationCallDone);
+                  } else if (fnName === 'Metadata_metadata_at_version') {
+                    simulator.notify({
+                      operationId: opId,
+                      event: 'operationCallDone',
+                      output: prefixedMetadataV16,
+                    } as OperationCallDone);
+                  }
+
+                  return { result: 'started', operationId: opId } as MethodResponse;
+                },
+              });
+
+              vi.spyOn(api.chainHead, 'follow').mockResolvedValue(undefined as any);
+              vi.spyOn(api.chainHead, 'bestRuntimeVersion').mockResolvedValue(v2Runtime as any);
+
+              let readyCount = 0;
+              const ready = new Promise<void>((resolve) => {
+                api.on('ready', () => {
+                  readyCount += 1;
+                  resolve();
+                });
+              });
+              const upgraded = new Promise<void>((resolve) => api.once('runtimeUpgraded', () => resolve()));
+
+              // Single reconnect pauses inside setupMetadata's cache lookup
+              provider.setStatus('disconnected');
+              provider.setStatus('connected');
+              await cacheGetStarted.promise;
+
+              // In-band bestBlock commits v2 (V16) on this same connection
+              simulator.notify(simulator.nextBestBlock());
+              simulator.notify(simulator.nextNewBlock({ withRuntime: true }));
+              simulator.notify(simulator.nextBestBlock());
+
+              await upgraded;
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+
+              // Releasing reconnect's cache lookup with older V15 must emit 'ready' without overwriting V16
+              cacheGetGate.resolve(rawMetadataV15);
+              await ready;
+
+              expect(readyCount).toBe(1);
+              expect(api.runtimeVersion.specVersion).toBe(v2Runtime.specVersion);
+              expect(api.metadata.version).toBe('V16');
+              expect(unhandled).toEqual([]);
+            });
+
+            it('should still attach runtime upgrades and block event forwarding when an initial connect is superseded after _genesisHash is set', async () => {
+              const initProvider = new MockProvider();
+              const initSimulator = newChainHeadSimulator({ provider: initProvider });
+              initSimulator.notify(initSimulator.initializedEvent);
+              initSimulator.notify(initSimulator.nextNewBlock());
+              initSimulator.notify(initSimulator.nextNewBlock());
+
+              let cacheGetCalls = 0;
+              const firstCacheGetStarted = deferred<void>();
+              const firstCacheGetGate = deferred<string | null>();
+              const cacheStorage = createGatedCacheStorage(async () => {
+                cacheGetCalls += 1;
+                if (cacheGetCalls === 1) {
+                  firstCacheGetStarted.resolve();
+                  return firstCacheGetGate.promise;
+                }
+                return rawMetadataV15;
+              });
+
+              const client = new V2Client({ provider: initProvider, cacheMetadata: true, cacheStorage });
+              const subscribeSpy = vi.spyOn(client as any, 'subscribeRuntimeUpgrades');
+
+              const connectPromise = client.connect();
+              await firstCacheGetStarted.promise;
+              expect((client as any)._genesisHash).toBeDefined();
+              await initSimulator.cleanup();
+
+              // Provider drops and reconnects before attempt 1 finishes; feed fresh chainHead events for attempt 2
+              const secondSimulator = newChainHeadSimulator({ provider: initProvider });
+              const defaultFollow = initProvider.rpcRequests.chainHead_v1_follow;
+              initProvider.setRpcRequests({
+                chainHead_v1_follow: (...args: any[]) => {
+                  const subId = defaultFollow(...args);
+                  secondSimulator.notify(secondSimulator.initializedEvent);
+                  secondSimulator.notify(secondSimulator.nextNewBlock());
+                  secondSimulator.notify(secondSimulator.nextNewBlock());
+                  return subId;
+                },
+              });
+
+              initProvider.setStatus('disconnected');
+              initProvider.setStatus('connected');
+
+              await connectPromise;
+
+              firstCacheGetGate.resolve(rawMetadataV15);
+              await waitFor(30);
+
+              expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+              const forwardedBestBlocks: number[] = [];
+              client.on('bestBlock', (block) => forwardedBestBlocks.push(block.number));
+              secondSimulator.notify(secondSimulator.nextBestBlock());
+              await vi.waitFor(() => expect(forwardedBestBlocks.length).toBe(1));
+
+              await client.disconnect();
+              await secondSimulator.cleanup();
+              expect(unhandled).toEqual([]);
+            });
           });
         });
 

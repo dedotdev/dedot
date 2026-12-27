@@ -25,6 +25,15 @@ const FAULTS: Fault[] = [
   { name: 'no blocks on current', apply: (_, c) => void (c && (c.noBlocks = true)) },
   { name: 'stop current', apply: (_, c) => void c?.injectStop() },
   {
+    name: 'runtime upgrade with transient error',
+    apply: (ps, c) => {
+      if (!c) return;
+      const nextBump = c.runtimeSpecBump + 1;
+      for (const p of ps) p.runtimeSpecBump = nextBump;
+      c.injectRuntimeUpgrade({ specBump: nextBump, failVersionChecks: 1, failMetadataChecks: 1 });
+    },
+  },
+  {
     name: 'blackhole the others',
     apply: async (ps, c) => {
       for (const p of ps) if (p !== c) await p.setMode('blackhole');
@@ -36,6 +45,7 @@ async function healAll(proxies: FaultProxy[]) {
   for (const p of proxies) {
     p.noBlocks = false;
     p.failMethods.clear();
+    p.clearRuntimeUpgradeFaults();
     if (p.mode !== 'pass') {
       // A frozen or silent link stays broken, cut it so the endpoint is usable again
       if (p.mode === 'freeze' || p.mode === 'silent') p.drop('reset');

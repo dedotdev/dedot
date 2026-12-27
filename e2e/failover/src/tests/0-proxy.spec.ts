@@ -118,4 +118,32 @@ describe('FaultProxy', () => {
     expect(ws.readyState).toBe(WebSocket.CLOSING);
     ws.terminate();
   });
+
+  it('runtimeSpecBump rewrites state_getRuntimeVersion specVersion', async () => {
+    const [a] = await makeProxies(['pass']);
+    const rpc = (ws: WebSocket, id: number, method: string, params: unknown[] = []) =>
+      new Promise<any>((resolve, reject) => {
+        const onMsg = (raw: any) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.id === id) {
+            ws.off('message', onMsg);
+            resolve(msg);
+          }
+        };
+        ws.on('message', onMsg);
+        ws.once('error', reject);
+        ws.send(JSON.stringify({ id, jsonrpc: '2.0', method, params }));
+      });
+
+    const ws = new WebSocket(a.url);
+    await new Promise((r) => ws.on('open', r));
+
+    const before = await rpc(ws, 1, 'state_getRuntimeVersion');
+    expect(typeof before.result?.specVersion).toBe('number');
+
+    a.runtimeSpecBump = 5;
+    const after = await rpc(ws, 2, 'state_getRuntimeVersion');
+    expect(after.result?.specVersion).toBe(before.result.specVersion + 5);
+    ws.terminate();
+  });
 });

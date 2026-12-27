@@ -40,16 +40,44 @@ jobs:
           mv ./ink-node-linux/ink-node ./ink-node
           chmod +x ink-node
 
+          curl -fL -O https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2612/polkadot-omni-node
+          chmod +x polkadot-omni-node
+
+          curl -fL -O https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2612/chain-spec-builder
+          chmod +x chain-spec-builder
+
+          curl -fL -O https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2611/coretime-westend_runtime-v1026001.compact.compressed.wasm
+          curl -fL -O https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2612/coretime-westend_runtime-v1027001.compact.compressed.wasm
+
       - name: Spawn networks
         run: |
           export PATH=$(pwd):$PATH
           export RUST_BACKTRACE=full
-          ./ink-node --rpc-port=9955 --state-pruning=archive --blocks-pruning=archive & 
+          ./ink-node --rpc-port=9955 --state-pruning=archive --blocks-pruning=archive &
           ./substrate-contracts-node --dev &
+
+          ./chain-spec-builder -c ./coretime-dev-spec.json create -s -t development -p 1005 -c westend-local -r ./coretime-westend_runtime-v1026001.compact.compressed.wasm named-preset development
+          node -e '
+            const fs = require("fs");
+            const spec = JSON.parse(fs.readFileSync("./coretime-dev-spec.json", "utf8"));
+            // Sudo::Key = twox128("Sudo") + twox128("Key"), set to //Alice sr25519 pubkey
+            spec.genesis.raw.top["0x5c0d1176a568c1f92944340dbfed9e9c530ebca703c85910e7164cb7d1c9e47b"] =
+              "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d";
+            fs.writeFileSync("./coretime-dev-spec.json", JSON.stringify(spec));
+          '
+          ./polkadot-omni-node --dev --chain ./coretime-dev-spec.json --dev-block-time 1000 --rpc-port=9966 --state-pruning=archive --blocks-pruning=archive --rpc-max-request-size 32 --rpc-max-response-size 32 &
 
           chmod +x ./e2e/nodes/wait-for-port.sh
           ./e2e/nodes/wait-for-port.sh 9944 30 &
-          ./e2e/nodes/wait-for-port.sh 9955 30
+          PID_9944=$!
+          ./e2e/nodes/wait-for-port.sh 9955 30 &
+          PID_9955=$!
+          ./e2e/nodes/wait-for-port.sh 9966 60 &
+          PID_9966=$!
+          wait "$PID_9944" && wait "$PID_9955" && wait "$PID_9966"
 
       - name: Run tests
+        env:
+          RUNTIME_UPGRADE_ENDPOINT: ws://127.0.0.1:9966
+          RUNTIME_UPGRADE_WASM_PATH: ${{ github.workspace }}/coretime-westend_runtime-v1027001.compact.compressed.wasm
         run: yarn workspace e2e-nodes run e2e:test

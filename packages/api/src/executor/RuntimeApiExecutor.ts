@@ -1,4 +1,4 @@
-import { RuntimeApiMethodDefLatest, TypeRegistry } from '@dedot/codecs';
+import { BlockHash, PortableRegistry, RuntimeApiMethodDefLatest, TypeRegistry } from '@dedot/codecs';
 import { Metadata, toRuntimeApiMethods, toRuntimeApiSpecs } from '@dedot/runtime-specs';
 import * as $ from '@dedot/shape';
 import type { AnyShape } from '@dedot/shape';
@@ -19,6 +19,7 @@ import {
   u8aToHex,
   UnknownApiError,
 } from '@dedot/utils';
+import type { ISubstrateClient, ISubstrateClientAt, SubstrateRuntimeVersion } from '../types.js';
 import { Executor, StateCallParams } from './Executor.js';
 import { buildCompatibilityError, padArgsForOptionalParams } from './validation-helpers.js';
 
@@ -34,12 +35,27 @@ export const FallbackRuntimeApiSpecs = { Metadata };
  * via `ApiOptions.runtimeApis` option.
  */
 export class RuntimeApiExecutor extends Executor {
+  readonly #runtimeVersion?: SubstrateRuntimeVersion;
+
+  constructor(
+    client: ISubstrateClientAt<any> | ISubstrateClient<any, any>,
+    atBlockHash?: BlockHash,
+    runtimeVersion?: SubstrateRuntimeVersion,
+  ) {
+    super(client, atBlockHash);
+    this.#runtimeVersion = runtimeVersion;
+  }
+
   doExecute(runtimeApi: string, method: string): GenericRuntimeApiMethod {
     const runtimeApiName = stringPascalCase(runtimeApi);
     const methodName = stringSnakeCase(method);
 
+    // Snapshot the registry once so typeIds from `metadata.apis` are always encoded/decoded
+    // against that same registry even if a concurrent runtime upgrade swaps `client.registry`.
+    const registry = this.#tryGetRegistry();
+
     const callName = this.#callName({ runtimeApiName, methodName });
-    const callSpec = this.#findRuntimeApiMethodSpec(runtimeApiName, methodName);
+    const callSpec = this.#findRuntimeApiMethodSpec(runtimeApiName, methodName, registry);
 
     assert(callSpec, new UnknownApiError(`Runtime api spec not found for ${callName}`));
 
@@ -53,7 +69,7 @@ export class RuntimeApiExecutor extends Executor {
         params,
         withCodecs
           ? ({} as unknown as TypeRegistry) // intentional trick to pass-by client initialization
-          : this.registry,
+          : registry || this.registry,
       );
 
       const $ParamsTuple = $.Tuple(
@@ -61,6 +77,7 @@ export class RuntimeApiExecutor extends Executor {
           this.#findCodec(
             param, // --
             `Codec not found for param ${param.name}`,
+            registry,
           ),
         ),
       );
@@ -77,7 +94,7 @@ export class RuntimeApiExecutor extends Executor {
             args,
             {
               apiName: `${runtimeApi}.${method}`,
-              registry: this.registry,
+              registry: registry || this.registry,
             },
           );
         }
@@ -95,7 +112,7 @@ export class RuntimeApiExecutor extends Executor {
 
       const result = await this.stateCall(callParams);
 
-      return this.tryDecode(callSpec, result);
+      return this.tryDecode(callSpec, result, registry);
     };
 
     callFn.meta = callSpec;
@@ -103,23 +120,39 @@ export class RuntimeApiExecutor extends Executor {
     return callFn;
   }
 
-  tryDecode(callSpec: RuntimeApiMethodSpec, raw: any) {
-    const $codec = this.#findCodec(callSpec, `Codec not found to decode respond data for ${this.#callName(callSpec)}`);
+  tryDecode(callSpec: RuntimeApiMethodSpec, raw: any, registry?: PortableRegistry<any>) {
+    const $codec = this.#findCodec(
+      callSpec,
+      `Codec not found to decode respond data for ${this.#callName(callSpec)}`,
+      registry,
+    );
     return $codec.tryDecode(raw);
   }
 
-  tryEncode(paramSpec: RuntimeApiMethodParamSpec, value: any): Uint8Array {
-    const $codec = this.#findCodec(paramSpec, `Codec not found to encode input for param ${paramSpec.name}`);
+  tryEncode(paramSpec: RuntimeApiMethodParamSpec, value: any, registry?: PortableRegistry<any>): Uint8Array {
+    const $codec = this.#findCodec(paramSpec, `Codec not found to encode input for param ${paramSpec.name}`, registry);
     return $codec.tryEncode(value);
   }
 
-  #findCodec(spec: { typeId?: number; type?: string; codec?: AnyShape }, error?: string): AnyShape {
-    const { codec, typeId, type } = spec;
+  #tryGetRegistry(): PortableRegistry<any> | undefined {
+    try {
+      return this.registry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #findCodec(
+    spec: { typeId?: number; type?: string; codec?: AnyShape },
+    error?: string,
+    registry?: PortableRegistry<any>,
+  ): AnyShape {
+    const { codec, typeId } = spec;
 
     if (codec) return codec;
 
     if (isNumber(typeId)) {
-      return this.registry.findCodec(typeId);
+      return (registry || this.registry).findCodec(typeId);
     }
 
     throw new Error(error || 'Codec not found');
@@ -129,7 +162,11 @@ export class RuntimeApiExecutor extends Executor {
     return `${runtimeApiName}_${methodName}`;
   }
 
-  #findRuntimeApiMethodSpec(runtimeApi: string, method: string): RuntimeApiMethodSpec | undefined {
+  #findRuntimeApiMethodSpec(
+    runtimeApi: string,
+    method: string,
+    registry?: PortableRegistry<any>,
+  ): RuntimeApiMethodSpec | undefined {
     const targetVersion = this.#findTargetRuntimeApiVersion(runtimeApi);
 
     if (!isNumber(targetVersion)) return undefined;
@@ -137,7 +174,7 @@ export class RuntimeApiExecutor extends Executor {
     const userDefinedSpec = this.#findDefinedSpec(this.client.options.runtimeApis, runtimeApi, method, targetVersion);
     if (userDefinedSpec) return userDefinedSpec;
 
-    const methodDef = this.#findRuntimeApiMethodDef(runtimeApi, method);
+    const methodDef = this.#findRuntimeApiMethodDef(runtimeApi, method, registry);
     if (methodDef) {
       return this.#toMethodSpec(runtimeApi, methodDef);
     }
@@ -145,16 +182,21 @@ export class RuntimeApiExecutor extends Executor {
     return this.#findDefinedSpec(FallbackRuntimeApiSpecs, runtimeApi, method, targetVersion);
   }
 
-  #findRuntimeApiMethodDef(runtimeApi: string, method: string): RuntimeApiMethodDefLatest | undefined {
-    try {
-      for (const api of this.metadata.apis) {
-        if (api.name !== runtimeApi) continue;
+  #findRuntimeApiMethodDef(
+    runtimeApi: string,
+    method: string,
+    registry?: PortableRegistry<any>,
+  ): RuntimeApiMethodDefLatest | undefined {
+    const metadata = registry?.metadata;
+    if (!metadata) return undefined;
 
-        for (const apiMethod of api.methods) {
-          if (apiMethod.name === method) return apiMethod;
-        }
+    for (const api of metadata.apis) {
+      if (api.name !== runtimeApi) continue;
+
+      for (const apiMethod of api.methods) {
+        if (apiMethod.name === method) return apiMethod;
       }
-    } catch {}
+    }
   }
 
   #toMethodSpec(runtimeApi: string, methodDef: RuntimeApiMethodDefLatest): RuntimeApiMethodSpec {
@@ -174,6 +216,10 @@ export class RuntimeApiExecutor extends Executor {
 
   #findTargetRuntimeApiVersion(runtimeApi: string): number | undefined {
     const runtimeApiHash = calcRuntimeApiHash(runtimeApi);
+    if (this.#runtimeVersion) {
+      return this.#runtimeVersion.apis[runtimeApiHash] || FallbackRuntimeApis[runtimeApiHash];
+    }
+
     try {
       return this.client.runtimeVersion.apis[runtimeApiHash] || FallbackRuntimeApis[runtimeApiHash];
     } catch {

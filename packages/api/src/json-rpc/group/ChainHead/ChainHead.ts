@@ -169,6 +169,14 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     this.#recovering = reconnecting;
   };
 
+  #rejectPendingHandlers(error: ChainHeadError) {
+    this.#pendingOperations = {};
+    Object.values(this.#handlers).forEach(({ defer, operationId }) => {
+      defer.reject(error);
+      delete this.#handlers[operationId];
+    });
+  }
+
   #reconnected() {
     const reconnecting = this.#reconnecting;
     if (!reconnecting) return;
@@ -176,6 +184,10 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
     this.#reconnecting = undefined;
     if (this.#recovering === reconnecting) this.#recovering = undefined;
     reconnecting.resolve();
+
+    // Operations that already received an operationId on the dead subscription will never
+    // receive follow events on the new one; reject with ChainHeadStopError so they retry or fail cleanly.
+    this.#rejectPendingHandlers(new ChainHeadStopError('ChainHead subscription reconnected!'));
   }
 
   /**
@@ -183,12 +195,15 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
    * @internal
    */
   abortReconnection() {
+    const error = new ChainHeadError('Disconnected while waiting for the connection to come back');
+    this.#rejectPendingHandlers(error);
+
     const reconnecting = this.#reconnecting;
     if (!reconnecting) return;
 
     this.#reconnecting = undefined;
     if (this.#recovering === reconnecting) this.#recovering = undefined;
-    reconnecting.reject(new ChainHeadError('Disconnected while waiting for the connection to come back'));
+    reconnecting.reject(error);
   }
 
   /**
@@ -661,19 +676,13 @@ export class ChainHead extends JsonRpcGroup<ChainHeadEvent> {
             //     after the chainHead is re-followed & the #recovering promise is resolved
             // 4.2. Operations that's already received an operationId, is waiting for its response
             //     will not receive any data, we'll throw a ChainHeadStopError to trigger retrying via the #retryQueue
-            Object.values(this.#handlers).forEach(({ defer, operationId }) => {
-              defer.reject(new ChainHeadStopError('ChainHead subscription stopped!'));
-              delete this.#handlers[operationId];
-            });
+            this.#rejectPendingHandlers(new ChainHeadStopError('ChainHead subscription stopped!'));
           })
           .catch((e: any) => {
             console.error(e);
             recovering.reject(new ChainHeadError('Cannot recover from stop event!'));
 
-            Object.values(this.#handlers).forEach(({ defer, operationId }) => {
-              defer.reject(new ChainHeadError('Cannot recover from stop event!'));
-              delete this.#handlers[operationId];
-            });
+            this.#rejectPendingHandlers(new ChainHeadError('Cannot recover from stop event!'));
 
             // Re-follow exhausted all attempts on the current endpoint;
             // escalate by switching to a different endpoint (if supported).

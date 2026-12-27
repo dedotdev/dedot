@@ -1292,6 +1292,21 @@ describe('WsProvider', () => {
 
         await provider.disconnect();
       });
+
+      it('does not retain or replay a request that failed in doSend() while disconnected', async () => {
+        const provider = new WsProvider(FAKE_WS_URL);
+
+        // Sending while disconnected rejects in doSend() and must remove the failed handler
+        await expect(provider.send('stale_method', [])).rejects.toThrow('Websocket connection is not connected');
+        expect(Object.keys((provider as any)._handlers)).toEqual([]);
+
+        const doSendSpy = vi.spyOn(provider as any, 'doSend');
+        await provider.connect();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        expect(doSendSpy).not.toHaveBeenCalled();
+        await provider.disconnect();
+      });
     });
   });
 
