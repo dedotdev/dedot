@@ -52,15 +52,21 @@ export function formatBalance(value: number | bigint | string | undefined, optio
     .substring(0, withAll ? decimals : Math.min(4, decimals))
     .replace(/0+$/, '');
 
-  return [
-    isNegative && '-',
-    Intl.NumberFormat(locale, {
-      style: 'decimal',
-      minimumFractionDigits: 2,
-      maximumFractionDigits: withAll ? Math.max(2, decimals) : 4,
-    }).format(+`${wholePart}.${decimalPart}`),
-    symbol && ` ${symbol}`,
-  ]
-    .filter(Boolean)
+  const formatter = Intl.NumberFormat(locale, { style: 'decimal', minimumFractionDigits: 2 });
+
+  // Format the whole part as a bigint and fill in the decimals digit by digit,
+  // a JS number only keeps 15-17 significant digits
+  const formatted = formatter
+    .formatToParts(BigInt(wholePart))
+    .map(({ type, value }) => (type === 'fraction' ? localizeDigits(decimalPart.padEnd(2, '0'), locale) : value))
     .join('');
+
+  return [isNegative && '-', formatted, symbol && ` ${symbol}`].filter(Boolean).join('');
+}
+
+// Some locales don't use the digits 0-9, e.g: ar-EG
+function localizeDigits(digits: string, locale: string): string {
+  const formatter = Intl.NumberFormat(locale);
+
+  return digits.replace(/\d/g, (digit) => formatter.format(+digit));
 }
