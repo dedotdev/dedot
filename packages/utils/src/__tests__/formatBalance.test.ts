@@ -34,6 +34,22 @@ describe('formatBalance', () => {
     expect(formatBalance(12_172_837, { decimals: 1, locale: 'ja-jp' })).toEqual('1,217,283.70');
   });
 
+  it('should keep all digits of large balances', () => {
+    expect(formatBalance(1_999_999_999_999_999_999n, { decimals: 18, withAll: true })).toEqual('1.999999999999999999');
+    expect(formatBalance(12_345_678_901_234_567_890n, { decimals: 10, withAll: true })).toEqual(
+      '1,234,567,890.123456789',
+    );
+    expect(formatBalance('123456789012345678901234', { decimals: 18, withAll: true })).toEqual(
+      '123,456.789012345678901234',
+    );
+    expect(formatBalance(99_999_999_999_999_999_999n, { decimals: 4 })).toEqual('9,999,999,999,999,999.9999');
+    expect(formatBalance(-9_007_199_254_740_993n, { decimals: 0 })).toEqual('-9,007,199,254,740,993.00');
+  });
+
+  it('should localize the decimals', () => {
+    expect(formatBalance(1_234_567_890n, { decimals: 5, locale: 'ar-EG', withAll: true })).toEqual('١٢٬٣٤٥٫٦٧٨٩');
+  });
+
   it('should throw error if input has bad chars', () => {
     expect(() => formatBalance('1.000000000001', { decimals: 12 })).toThrow(
       new DedotError('Invalid value: 1.000000000001 at position 1, bigint was expected'),
